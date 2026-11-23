@@ -130,6 +130,20 @@ public sealed class IsoImageTests
     }
 
     [Fact]
+    public async Task OpenAsync_AllowsSharedAllFfEmptyDirectoryExtent()
+    {
+        var image = await IsoImage.OpenAsync(CreateImage(0, Shape.FfEmptyDirectories));
+        Assert.Empty(Assert.IsType<VirtualDirectory>(image.Root.Find("EMPTYA")).Children);
+        Assert.Empty(Assert.IsType<VirtualDirectory>(image.Root.Find("EMPTYB")).Children);
+    }
+
+    [Fact]
+    public async Task OpenAsync_RejectsPartiallyFfInvalidDirectory()
+    {
+        await Assert.ThrowsAsync<InvalidDataException>(() => IsoImage.OpenAsync(CreateImage(0, Shape.PartialFfDirectory)));
+    }
+
+    [Fact]
     public async Task OpenAsync_RejectsMalformedDirectoryTree()
     {
         var source = CreateImage(0, Shape.MalformedTree);
@@ -225,7 +239,7 @@ public sealed class IsoImageTests
         Encoding.ASCII.GetBytes(DescriptorMagic).CopyTo(descriptor, 0);
         BinaryPrimitives.WriteUInt32LittleEndian(descriptor.AsSpan(20), RootSector);
         var executable = executableOverride ?? MakeExecutable(shape);
-        var rootLength = shape is Shape.NestedFile or Shape.EmptyDirectories or
+        var rootLength = shape is Shape.NestedFile or Shape.EmptyDirectories or Shape.FfEmptyDirectories or Shape.PartialFfDirectory or
             Shape.OutOfRangeDirectory or Shape.CyclicDirectoryExtent ? 192u : 64u;
         if (shape is Shape.MalformedTree or Shape.EmptyName or Shape.MissingDefaultExecutable)
             rootLength = 64;
@@ -250,6 +264,16 @@ public sealed class IsoImageTests
                 WriteEntry(root, 0, "default.xex", DefaultExecutableSector, checked((uint)executable.Length), isDirectory: false, right: 16);
                 WriteEntry(root, 64, "EMPTYA", 0, 0, isDirectory: true, right: 32);
                 WriteEntry(root, 128, "EMPTYB", 0, 0, isDirectory: true);
+                break;
+            case Shape.FfEmptyDirectories:
+            case Shape.PartialFfDirectory:
+                WriteEntry(root, 0, "default.xex", DefaultExecutableSector, checked((uint)executable.Length), isDirectory: false, right: 16);
+                WriteEntry(root, 64, "EMPTYA", NestedDirectorySector, 32, isDirectory: true, right: 32);
+                WriteEntry(root, 128, "EMPTYB", NestedDirectorySector, 32, isDirectory: true);
+                var empty = Enumerable.Repeat((byte)0xFF, 32).ToArray();
+                if (shape == Shape.PartialFfDirectory)
+                    empty[^1] = 0;
+                source.Write(partitionOffset + NestedDirectorySector * 2048L, empty);
                 break;
             case Shape.MalformedTree:
                 WriteEntry(root, 0, "default.xex", DefaultExecutableSector, checked((uint)executable.Length), isDirectory: false, right: ushort.MaxValue);
@@ -328,6 +352,8 @@ public sealed class IsoImageTests
         Simple,
         NestedFile,
         EmptyDirectories,
+        FfEmptyDirectories,
+        PartialFfDirectory,
         MalformedTree,
         OutOfRangeDirectory,
         CyclicDirectoryExtent,

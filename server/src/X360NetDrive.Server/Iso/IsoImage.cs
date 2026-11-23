@@ -17,6 +17,7 @@ public sealed class IsoImage
     public required byte DiscNumber { get; init; }
     public required byte DiscCount { get; init; }
     public required long PartitionOffset { get; init; }
+    public bool IsOriginalXbox { get; init; }
     public string? DisplayTitle { get; init; }
     public string? TitleWarning { get; init; }
 
@@ -43,7 +44,11 @@ public sealed class IsoImage
         var root = await reader.ReadAsync("", BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(20)),
             BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(24)), 0);
         if (root.Find("default.xex") is not VirtualFile executable)
-            throw new InvalidDataException("The ISO does not contain default.xex.");
+        {
+            if (root.Find("default.xbe") is not VirtualFile xbe)
+                throw new InvalidDataException("The ISO does not contain default.xex or default.xbe.");
+            return await OpenOriginalAsync(partition, root, partitionOffset, xbe, cancellationToken);
+        }
         var prefix = new byte[24];
         await executable.ReadExactlyAsync(0, prefix, cancellationToken);
         if (!prefix.AsSpan(0, 4).SequenceEqual("XEX2"u8))
@@ -80,6 +85,40 @@ public sealed class IsoImage
         throw new InvalidDataException("The XEX does not contain execution metadata.");
     }
 
+    private static async Task<IsoImage> OpenOriginalAsync(SliceVirtualFile partition, VirtualDirectory root,
+        long partitionOffset, VirtualFile executable, CancellationToken cancellationToken)
+    {
+        const int headerLength = 0x11c;
+        const int certificateLength = 92;
+        if (executable.Length < headerLength)
+            throw new InvalidDataException("default.xbe has a truncated header.");
+        var header = new byte[headerLength];
+        await executable.ReadExactlyAsync(0, header, cancellationToken);
+        if (!header.AsSpan(0, 4).SequenceEqual("XBEH"u8))
+            throw new InvalidDataException("default.xbe is not an original Xbox XBE executable.");
+        uint imageBase = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0x104));
+        uint certificateAddress = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0x118));
+        long offset = (long)certificateAddress - imageBase;
+        if (offset < 0 || offset > executable.Length - certificateLength)
+            throw new InvalidDataException("XBE certificate lies outside the executable.");
+        var certificate = new byte[certificateLength];
+        await executable.ReadExactlyAsync(offset, certificate, cancellationToken);
+        uint declaredSize = BinaryPrimitives.ReadUInt32LittleEndian(certificate);
+        if (declaredSize < certificateLength || declaredSize > executable.Length - offset)
+            throw new InvalidDataException("XBE certificate is truncated.");
+        string title = Encoding.Unicode.GetString(certificate, 12, 80).Split('\0')[0].Trim();
+        return new IsoImage
+        {
+            Partition = partition, Root = root, PartitionOffset = partitionOffset,
+            IsOriginalXbox = true,
+            TitleId = BinaryPrimitives.ReadUInt32LittleEndian(certificate.AsSpan(8)),
+            MediaId = 0, Version = 0, BaseVersion = 0, Platform = 0, ExecutableType = 0,
+            DiscNumber = 0, DiscCount = 0,
+            DisplayTitle = title.Length == 0 ? null : title,
+            TitleWarning = title.Length == 0 ? "XBE certificate has no title." : null
+        };
+    }
+
     private sealed class DirectoryReader(VirtualFile partition, CancellationToken cancellationToken)
     {
         private readonly HashSet<(uint Sector, uint Size)> visited = [];
@@ -93,13 +132,15 @@ public sealed class IsoImage
             var directory = new VirtualDirectory(name, partition.LastModified);
             if (size == 0)
                 return directory;
-            if (!visited.Add((sector, size)))
-                throw new InvalidDataException("Cyclic ISO directory extent.");
             var offset = (long)sector * 2048;
             if (offset > partition.Length || size > partition.Length - offset)
                 throw new InvalidDataException("ISO directory lies outside the game partition.");
             var table = new byte[checked((int)size)];
             await partition.ReadExactlyAsync(offset, table, cancellationToken);
+            if (table.AsSpan().IndexOfAnyExcept((byte)0xFF) < 0)
+                return directory;
+            if (!visited.Add((sector, size)))
+                throw new InvalidDataException("Cyclic ISO directory extent.");
             var stack = new Stack<int>();
             var seen = new HashSet<int>();
             stack.Push(0);

@@ -38,7 +38,7 @@ func manifestFixture(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true}`))
+		w.Write([]byte(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true,"sectorBytes":512}`))
 	}))
 	t.Cleanup(server.Close)
 	return server

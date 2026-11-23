@@ -154,6 +154,7 @@ fi
 if [ "${MANAGED_SLOTS:-0}" = 1 ] && [ "${#LUN_LIST[@]}" -eq 1 ]; then
     case "${SLOT_TYPES[1]:-}" in
         disk) HTTP_DISK_URL="${SLOT_URLS[1]}" ;;
+        disk-4k) echo "[X360-NetDrive] 4 KiB-sector servers are not supported; update the server." >&2; exit 1 ;;
         webdav) echo "[X360-NetDrive] WebDAV sources are no longer supported; select an X360 Net Server." >&2; exit 1 ;;
         *) echo "[X360-NetDrive] Invalid source type in USB1." >&2; exit 1 ;;
     esac
@@ -183,7 +184,7 @@ for i in "${LUN_LIST[@]}"; do
 
     # Keep the raw export alive so the size check and padded view use the same snapshot.
     nbdkit --filter=truncate -U "$SOCK" nbd socket="$RAW_SOCK" truncate="$USB_DISK_BYTES"
-    nbd-client -unix "$SOCK" "$DEV"
+    nbd-client -unix "$SOCK" "$DEV" -b 512
     if [ -z "$NBD_DEVICES" ]; then
         NBD_DEVICES="$DEV"
     else

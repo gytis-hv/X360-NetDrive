@@ -91,7 +91,7 @@ fi
         result = self.run_action("--source-only")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text().splitlines()
-        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0", calls)
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512", calls)
         self.assertFalse(any("g_mass_storage" in line for line in calls))
         self.assertEqual((self.root / "state" / "devices").read_text(), "/dev/nbd0\n")
 
@@ -123,7 +123,7 @@ fi
         result = self.run_action("--source-only")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text().splitlines()
-        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0", calls)
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512", calls)
         self.assertEqual((state / "devices").read_text(), "/dev/nbd0\n")
         # A stale sparse mapping must never influence the fixed drive.
         (state / "usb-files").write_text("\n/dev/nbd7\n")
@@ -275,7 +275,7 @@ fi
         )
         self.assertEqual(len(nbdkit_calls), 2)
         self.assertRegex(nbdkit_calls[0], rf"^nbdkit -r -U \S+-raw\.sock curl {disk_url} ")
-        self.assertEqual(nbd_client_calls, ["nbd-client -unix /tmp/nbd1.sock /dev/nbd0"])
+        self.assertEqual(nbd_client_calls, ["nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512"])
         self.assertFalse(any(line.startswith("rclone ") for line in calls))
         self.assertFalse(any("floppy" in line for line in nbdkit_calls))
         self.assertFalse(any("x360-fat32.py" in line for line in calls))
@@ -293,7 +293,45 @@ fi
             "truncate=2199023255040"
         )
         self.assertLess(calls.index(size), calls.index(padded))
-        self.assertLess(calls.index(padded), calls.index("nbd-client -unix /tmp/nbd1.sock /dev/nbd0"))
+        self.assertLess(calls.index(padded), calls.index("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512"))
+
+    def test_managed_disk_uses_512_byte_nbd_blocks(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "source.conf").write_text(
+            "MANAGED_SLOTS=1\nSLOT_TYPES=()\nSLOT_URLS=()\n"
+            "SLOT_TYPES[1]=disk\nSLOT_URLS[1]='http://server.test/disk'\n"
+        )
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        raw = str(state / "nbd1-raw.sock")
+        self.assertIn(f"nbd-size {raw} 2199023255040", calls)
+        self.assertIn(
+            f"nbdkit --filter=truncate -U /tmp/nbd1.sock nbd socket={raw} truncate=2199023255040",
+            calls,
+        )
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512", calls)
+
+    def test_card_discovery_uses_512_byte_disk_geometry(self):
+        self.config.write_text('HTTP_DISK_URL="http://server.test/exports/id/disk"\n')
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512",
+                      self.calls.read_text().splitlines())
+
+    def test_managed_four_k_disk_is_rejected_before_device_changes(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "source.conf").write_text(
+            "MANAGED_SLOTS=1\nSLOT_TYPES=()\nSLOT_URLS=()\n"
+            "SLOT_TYPES[1]=disk-4k\nSLOT_URLS[1]='http://server.test/disk-4k'\n"
+        )
+        result = self.run_action("--source-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("4 KiB-sector servers are not supported", result.stderr)
+        self.assertFalse(any(line.startswith(("curl ", "nbdkit ", "nbd-client "))
+                             for line in self.calls.read_text().splitlines()))
 
     def test_source_size_check_failure_prevents_padding_and_usb_connection(self):
         self.config.write_text('HTTP_DISK_URL="http://disk.test/disk"\n')

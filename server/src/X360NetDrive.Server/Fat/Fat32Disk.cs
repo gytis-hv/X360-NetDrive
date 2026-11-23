@@ -4,10 +4,13 @@ using X360NetDrive.Server.Storage;
 
 namespace X360NetDrive.Server.Fat;
 
+internal sealed class Fat32CapacityException(string message) : IOException(message);
+
 /// <summary>A read-only, on-demand MBR disk containing a single FAT32 volume.</summary>
 public sealed class Fat32Disk : VirtualFile
 {
-    private const int SectorSize = 512;
+    public const int SectorSize = 512;
+    public const long MaximumDiskBytes = 2L * 1024 * 1024 * 1024 * 1024 - SectorSize;
     private const int SectorsPerCluster = 64;
     private const int ClusterSize = SectorSize * SectorsPerCluster;
     private const uint PartitionStart = 2048;
@@ -89,10 +92,13 @@ public sealed class Fat32Disk : VirtualFile
         if (totalClusters > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
         clusterCount = (uint)totalClusters;
-        var fatSectors = (totalClusters + 2 + 127) / 128;
+        var entriesPerSector = SectorSize / sizeof(uint);
+        var fatSectors = (totalClusters + 2 + (ulong)entriesPerSector - 1) / (ulong)entriesPerSector;
         var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * SectorsPerCluster);
+        if ((PartitionStart + partitionSectors) * SectorSize > (ulong)MaximumDiskBytes)
+            throw new Fat32CapacityException("The virtual library exceeds the Pi's 512-byte-sector USB disk capacity.");
         if (partitionSectors > uint.MaxValue || PartitionStart + partitionSectors > (ulong)uint.MaxValue + 1)
-            throw new InvalidDataException("MBR sector address limit exceeded.");
+            throw new Fat32CapacityException("MBR sector address limit exceeded.");
 
         fatStart = (long)(PartitionStart + ReservedSectors) * SectorSize;
         fatLength = (long)fatSectors * SectorSize;
@@ -170,6 +176,8 @@ public sealed class Fat32Disk : VirtualFile
         var count = ((ulong)bytes + ClusterSize - 1) / ClusterSize;
         if (count == 0 || nextCluster + count - 2 > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
+        if (nextCluster + count - 2 > (ulong)(MaximumDiskBytes / ClusterSize))
+            throw new Fat32CapacityException("The virtual library exceeds the Pi's 512-byte-sector USB disk capacity.");
         var start = (uint)nextCluster;
         allocations.Add(new Allocation(start, (uint)count));
         nextCluster += count;

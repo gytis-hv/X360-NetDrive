@@ -35,6 +35,8 @@ def main():
     args = parser.parse_args()
     try:
         size = export_size(args.socket)
+        if args.maximum <= 0 or args.maximum % 512:
+            raise ValueError(f"maximum {args.maximum} is invalid for 512-byte sectors")
         if size == 0 or size % 512 or size > args.maximum:
             raise ValueError(f"source size {size} is invalid or exceeds {args.maximum} bytes")
     except (OSError, ValueError) as error:

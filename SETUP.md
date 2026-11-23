@@ -1,6 +1,6 @@
 # Prepare and use
 
-This guide covers X360 Net Server and its ISO library. You need a
+This guide covers X360 Net Server and its ISO and existing GOD libraries. You need a
 Raspberry Pi Zero 2 W, a microSD card of at least 8 GB, a data-capable micro-USB
 cable, a 2.4 GHz Wi-Fi network, and a host that remains available while using
 the console. Use only content you are entitled to use.
@@ -53,41 +53,99 @@ Replace the ISO path and host LAN address. Keep the process running. The host
 must have access to the ISO files and the Pi must be able to reach the port.
 The server scans recursively for `.iso` files, ignores other files and does
 not follow symbolic links or junctions. Unsupported or locked ISOs are
-excluded and reported; startup fails if none can be exposed.
+excluded and reported; startup fails if no supported ISO or GOD package can be exposed.
 
 For one ISO, use `--iso "D:\Xbox360\Game.iso"` instead of `--iso-root`.
 `--iso` can also name a directory containing exactly one immediate ISO.
 Use only one of `--iso` and `--iso-root`; an optional `--title "My Game"`
 overrides the title in single-ISO mode.
 
+For a mixed library, use `--library-root "D:\Xbox360\Games"` instead of
+`--iso`, `--iso-root`, or `--god-root`. It scans the same directory for ISOs,
+existing GOD packages, and standalone STFS content (including arcade games,
+add-ons, and title updates).
+
 Open `http://192.168.1.50:8081/health` and the root URL
-`http://192.168.1.50:8081/`. The root response contains `games`, `excluded`,
-`warnings`, and a `disk` path such as `/exports/<snapshot>/disk`. Enter the
+`http://192.168.1.50:8081/`. The root response contains `games`, `godPackages`, `contentPackages`, `excluded`,
+`warnings`, `sectorBytes` (512), and a `disk` path such as
+`/exports/<snapshot>/disk`. Enter the
 server base URL in step 3, not the snapshot path. Check `excluded` and
 `warnings` before connecting the Pi.
 
 The server exposes one disk using HTTP byte ranges. No padding file is needed. It reads ISO
 files without modifying them or creating a full extracted or disk-image copy.
-Keep the ISOs and the running server unchanged while the Xbox has the disk.
+Keep the source files and the running server unchanged while the Xbox has the disk.
 
-By default, content appears under `Games/ISOs/` using locally read XEX/XDBF
+By default, Xbox 360 content appears under `Games/ISOs/` using locally read XEX/XDBF
 titles and available title, disc, and media identifiers. Missing or unsupported
 metadata falls back to the filename with a warning; FAT-unsafe characters and
 duplicate names are handled and reported. `--iso-metadata-layout false` instead
 uses the source-relative hierarchy under `Games/`. For a compatible launcher,
 configure its scan path and depth for the selected layout.
 
+Original Xbox XDVDFS ISOs found in the same library are exposed under
+`Games/Original/`. The folder uses the title and title ID from `default.xbe`;
+FAT-incompatible characters and duplicate names are handled as for Xbox 360
+titles. If the certificate title is empty, the ISO filename is used and a
+warning is reported. The original executable and game files are streamed
+unchanged. This folder remains under `Games/Original/` even with
+`--iso-metadata-layout false`. GOD projection does not support original Xbox
+ISOs; the server reports a warning and continues to expose their files.
+USB visibility does not establish that an original Xbox title is playable on
+the console or its emulator.
+
+### Existing GOD packages
+
+Add `--god-root "D:\Xbox360\GOD"` to any server command above, or use it
+without an ISO option for a GOD-only library. The directory is scanned
+recursively without following symbolic links or junctions. Put each package
+header beside its matching `.data` directory, for example:
+
+```text
+GOD/
+  downloaded/game/<package-name>
+  downloaded/game/<package-name>.data/Data0000
+  downloaded/game/<package-name>.data/Data0001
+```
+
+The server reads the title ID and content type from the header and exposes the
+original files as `Content/0000000000000000/<TitleID>/<ContentType>/<package-name>`
+and its adjacent `.data` directory. It supports SVOD packages with content type
+`00007000` or `00005000`. Package headers, consecutive data-part names, count,
+and total size are checked, but digital signatures, hashes, licenses, and launchability
+are not verified. Incomplete, invalid, inaccessible, or duplicate packages are
+excluded and reported in the startup log and manifest; duplicate paths are
+compared case-insensitively. Inspect `excluded` before connecting the Pi.
+
+After changing source files, stop using the drive on the Xbox, restart the
+server, and reconnect the Pi so it discovers the new snapshot. This imports
+existing packages unchanged; it does not convert ISOs into GOD packages.
+
 Title extraction supports plaintext and AES-CBC-encrypted XEX resources in
 uncompressed, basic-compressed, or normal LZX-compressed images. LZX input is
 SHA-1 checked and bounded; see the [server notices](server/THIRD_PARTY_NOTICES.md)
 for decoder attribution. Exported executable bytes are not changed.
 
-`--god true` additionally creates an **experimental**, unsigned and unlicensed
+Separately, `--god true` creates an **experimental**, unsigned and unlicensed
 GOD/SVOD projection; successful direct XEX launch does not prove GOD dashboard
 launch works. This option scans the image and stores hash metadata in the
 server cache (about 36 MiB for a 7.5 GB partition). `--cache <directory>`
 changes its location. Graceful shutdown removes that run's metadata; forced
 termination can leave it behind.
+It can be used alongside `--god-root`; if their native package paths collide,
+the existing package is excluded in favor of the generated projection.
+
+Standalone STFS packages found under `--god-root` or `--library-root` are also
+exposed unchanged under the native title ID and content type folders. Their
+header fields are checked, but package hashes, signatures and licenses are not
+validated. Arcade games, add-ons and title updates may require console or
+launcher configuration and suitable licenses; visibility does not prove they
+will launch. The virtual disk must fit the Pi's fixed capacity just under
+2 TiB. ISO games and imported packages are ordered together by relative source
+path, case-insensitively with a case-sensitive tie-breaker. The first item that
+would overflow, and every later item, is excluded rather than partially exposed.
+Check the manifest's `excluded` list and startup logs. If the first valid item
+alone does not fit, the server fails explicitly.
 
 ## 2. Flash the Pi image
 
@@ -163,13 +221,20 @@ other connected USB devices can affect that name. Keep the same folder layout
 on each server to reuse Aurora's scan path, and rescan after changing libraries.
 Unmount a selected server before deleting its profile.
 
-The USB disk always reports 2 TiB minus one 512-byte sector
-(2,199,023,255,040 bytes). The Pi pads smaller source disks with zeroes without
+Update the Pi and server together if using the earlier 4 KiB-sector build.
+The updated Pi rejects 4 KiB-sector servers. Use the server base URL rather
+than an old snapshot disk URL.
+
+The USB disk reports 2 TiB minus one sector (2,199,023,255,040 bytes) with 512-byte logical
+sectors. The Pi pads smaller source disks with zeroes without
 changing their partitions or increasing their usable filesystem space, and
 rejects larger or non-sector-aligned sources instead of truncating them.
 This fixed capacity may help Aurora recognize a switched drive, but other
 identity factors have not been ruled out. Existing Aurora scan paths may need
 updating once after changing from the previous variable-size disk.
+An ISO game failed to launch on the earlier 4 KiB-sector format but launched
+from a 512-byte-sector test disk. Each FAT32 file remains limited to
+4,294,967,295 bytes.
 
 **Switching servers briefly reconnects the USB drive.** Stop every game and
 return to the dashboard first; the page requires confirmation. Temporary

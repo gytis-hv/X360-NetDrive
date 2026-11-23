@@ -14,7 +14,7 @@ OPTIONS_MAGIC = 0x49484156454F5054
 
 
 class NbdSizeTests(unittest.TestCase):
-    def run_check(self, size, malformed=False):
+    def run_check(self, size, malformed=False, maximum=MAXIMUM):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "nbd.sock")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -44,7 +44,7 @@ class NbdSizeTests(unittest.TestCase):
                 thread.start()
                 try:
                     result = subprocess.run(
-                        [sys.executable, str(SCRIPT), path, str(MAXIMUM)],
+                        [sys.executable, str(SCRIPT), path, str(maximum)],
                         capture_output=True, text=True, timeout=10,
                     )
                 finally:
@@ -71,6 +71,11 @@ class NbdSizeTests(unittest.TestCase):
         result = self.run_check(512, malformed=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("fixed newstyle negotiation", result.stderr)
+
+    def test_rejects_unaligned_maximum(self):
+        result = self.run_check(512, maximum=MAXIMUM - 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid for 512-byte sectors", result.stderr)
 
 
 if __name__ == "__main__":

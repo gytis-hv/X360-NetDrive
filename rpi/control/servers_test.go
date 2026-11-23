@@ -158,7 +158,7 @@ func TestDiscoverSourceAcceptsCurrentReadOnlyDiskManifest(t *testing.T) {
 	const diskPath = "/exports/0123456789abcdef01234567/disk"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q}`, diskPath)
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, diskPath)
 	}))
 	defer server.Close()
 
@@ -172,11 +172,75 @@ func TestDiscoverSourceAcceptsCurrentReadOnlyDiskManifest(t *testing.T) {
 	}
 }
 
+func TestDiscoverSourceValidatesDiskGeometry(t *testing.T) {
+	const id = "0123456789abcdef01234567"
+	cases := []struct {
+		name, path, sectorField, wantKind string
+		size                              int64
+		wantError                         bool
+	}{
+		{"legacy without sector size", "disk", "", "disk", 512, false},
+		{"explicit sector size", "disk", `,"sectorBytes":512`, "disk", 512, false},
+		{"four k", "disk-4k", `,"sectorBytes":4096`, "", 4096, true},
+		{"four k missing size", "disk-4k", "", "", 4096, true},
+		{"four k wrong size", "disk-4k", `,"sectorBytes":512`, "", 4096, true},
+		{"legacy wrong size", "disk", `,"sectorBytes":4096`, "", 4096, true},
+		{"unsupported size", "disk-4k", `,"sectorBytes":8192`, "", 8192, true},
+		{"four k unaligned", "disk-4k", `,"sectorBytes":4096`, "", 4608, true},
+		{"legacy unaligned", "disk", "", "", 513, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/exports/" + id + "/" + tc.path
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":%d,"disk":%q%s}`, tc.size, path, tc.sectorField)
+			}))
+			defer server.Close()
+			got, err := discoverSource(context.Background(), server.Client(), server.URL)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("discoverSource() = %#v, want geometry error", got)
+				}
+			} else if err != nil || got != (discoveredSource{Kind: tc.wantKind, URL: server.URL + path}) {
+				t.Fatalf("discoverSource() = %#v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPrepareSourcesWrites512ByteKind(t *testing.T) {
+	const path = "/exports/0123456789abcdef01234567/disk"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, path)
+	}))
+	defer server.Close()
+	configFile := filepath.Join(t.TempDir(), "servers.json")
+	stateDir := t.TempDir()
+	s := settings{Version: 1, Servers: []savedServer{{ID: "0123456789abcdef", Name: "Primary", URL: server.URL}},
+		Slots: []string{"", "0123456789abcdef", "", "", "", "", "", ""}}
+	if err := saveSettings(configFile, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSources(context.Background(), configFile, stateDir, server.Client()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(stateDir, "source.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("MANAGED_SLOTS=1\nSLOT_TYPES=()\nSLOT_URLS=()\nSLOT_TYPES[1]='disk'\nSLOT_URLS[1]='%s%s'\n", server.URL, path)
+	if string(got) != want {
+		t.Fatalf("prepared config = %q, want %q", got, want)
+	}
+}
+
 func TestPrepareSourcesRefreshesManifestSnapshotOnEachCall(t *testing.T) {
 	diskID := "0123456789abcdef01234567"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q}`, "/exports/"+diskID+"/disk")
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, "/exports/"+diskID+"/disk")
 	}))
 	defer server.Close()
 
@@ -254,7 +318,7 @@ func TestDiscoverSourceRejectsLegacyWebDAVWithoutProbing(t *testing.T) {
 	}
 }
 
-func TestDiscoverSourceRefreshesLegacySnapshotURL(t *testing.T) {
+func TestDiscoverSourceRefreshesSnapshotURL(t *testing.T) {
 	const old = "/exports/0123456789abcdef01234567/disk"
 	const current = "/exports/abcdef0123456789abcdef01/disk"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -262,7 +326,7 @@ func TestDiscoverSourceRefreshesLegacySnapshotURL(t *testing.T) {
 			t.Errorf("requested %s, want root manifest", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q}`, current)
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, current)
 	}))
 	defer server.Close()
 	got, err := discoverSource(context.Background(), server.Client(), server.URL+old)
@@ -352,7 +416,7 @@ func TestDiscoverSourceRejectsForeignAndUnsafeDiskURLs(t *testing.T) {
 				if tc.name == "embedded_credentials" {
 					disk = "http://user@" + strings.TrimPrefix(server.URL, "http://") + "/exports/" + id + "/disk"
 				}
-				_, _ = fmt.Fprintf(w, `{"readOnly":%t,"diskBytes":%d,"disk":%q}`, tc.readOnly, tc.diskBytes, disk)
+				_, _ = fmt.Fprintf(w, `{"readOnly":%t,"diskBytes":%d,"disk":%q,"sectorBytes":512}`, tc.readOnly, tc.diskBytes, disk)
 			}))
 			defer server.Close()
 
@@ -390,12 +454,12 @@ func TestPrepareSourcesRejectsMultipleLegacyAssignmentsWithoutChangingRuntime(t 
 	secondID := "fedcba9876543210fedcba98"
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":2048,"disk":%q}`, "/exports/"+firstID+"/disk")
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, "/exports/"+firstID+"/disk")
 	}))
 	defer first.Close()
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q}`, "/exports/"+secondID+"/disk")
+		_, _ = fmt.Fprintf(w, `{"readOnly":true,"diskBytes":4096,"disk":%q,"sectorBytes":512}`, "/exports/"+secondID+"/disk")
 	}))
 	defer second.Close()
 

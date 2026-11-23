@@ -49,7 +49,7 @@ These are the current server's layout rules, included for review as product
 requirements.
 
 - **FR-31:** Scan the configured ISO library recursively, without following
-  symbolic links or junctions. Expose each supported ISO's contents in its own
+  symbolic links or junctions. Expose each supported Xbox 360 ISO's contents in its own
   folder under `Games/ISOs/`.
 - **FR-32:** By default, name the folder using the embedded display title and
   available metadata, in this order:
@@ -70,11 +70,25 @@ requirements.
   library should produce the same paths; adding or removing a collision may
   change existing paths.
 - **FR-36:** Offer the existing optional source-relative layout under `Games/`
-  instead of the default metadata-based layout.
+  for Xbox 360 ISOs instead of the default metadata-based layout.
 
 For example, `Games/ISOs/Example [12345678][Disc 1 of 2][ABCDEF01]/`
 contains that ISO's projected files, including its `default.xex` when present.
 The server presents the tree through the virtual FAT disk.
+
+- **FR-37:** Detect original Xbox XDVDFS ISOs in the same configured library
+  and expose their files under `Games/Original/`, using the title and title ID
+  from `default.xbe` where available. Original Xbox launch compatibility is
+  not guaranteed, and GOD projection is not supported for these images.
+- **FR-38:** Optionally scan a separate directory for existing SVOD GOD
+  packages and expose their unchanged headers and data files under the native
+  `Content/0000000000000000/<TitleID>/<ContentType>/` layout. Report invalid,
+  incomplete, and duplicate packages; support GOD-only and mixed libraries.
+  Import does not establish license validity or launch compatibility.
+- **FR-39:** Support one mixed library root containing ISO, GOD, and standalone
+  STFS packages such as arcade games, add-ons, and title updates. Preserve native
+  package bytes and report invalid or duplicate content. The fixed USB capacity
+  and console licensing and compatibility limitations still apply.
 
 ## 4. Server profiles and USB control
 
@@ -96,12 +110,13 @@ The server presents the tree through the virtual FAT disk.
 
 ## 5. Disk capacity and identity
 
-- **FR-18:** The Pi advertises a fixed USB disk capacity of 2 TiB minus one
-  512-byte sector, regardless of the selected source.
+- **FR-18:** The Pi advertises a fixed USB disk of 2 TiB minus one sector
+  with 512-byte logical sectors.
 - **FR-19:** Smaller source disks are padded with zeroes. This does not enlarge
   their filesystem or usable free space. Oversized or non-sector-aligned
-  sources are rejected rather than truncated. This requirement remains
-  provisional pending further investigation.
+  sources are rejected rather than truncated. The server includes whole
+  library items in relative-path alphabetical order until the next item would
+  overflow, then reports that item and all subsequent items as excluded.
 - **FR-20:** Each saved server profile should have a stable device identity,
   so Aurora can retain separate scan paths for different servers.
 - **FR-21:** A profile's Aurora device ID should remain stable across Pi

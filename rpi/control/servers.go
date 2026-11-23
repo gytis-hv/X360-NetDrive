@@ -188,9 +188,10 @@ func discoverSource(ctx context.Context, client *http.Client, address string) (d
 		return discoveredSource{}, errors.New("expected an X360 Net Server manifest; WebDAV sources are no longer supported")
 	}
 	var manifest struct {
-		Disk      string `json:"disk"`
-		DiskBytes int64  `json:"diskBytes"`
-		ReadOnly  bool   `json:"readOnly"`
+		Disk        string `json:"disk"`
+		DiskBytes   int64  `json:"diskBytes"`
+		ReadOnly    bool   `json:"readOnly"`
+		SectorBytes *int   `json:"sectorBytes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&manifest); err != nil {
 		return discoveredSource{}, fmt.Errorf("invalid server manifest (WebDAV sources are no longer supported): %w", err)
@@ -199,7 +200,10 @@ func discoverSource(ctx context.Context, client *http.Client, address string) (d
 	if manifest.Disk == "" || err != nil || disk.Scheme != base.Scheme || disk.Host != base.Host ||
 		disk.User != nil || !diskPathPattern.MatchString(disk.Path) ||
 		disk.RawQuery != "" || disk.Fragment != "" || !manifest.ReadOnly || manifest.DiskBytes <= 0 {
-		return discoveredSource{}, errors.New("server returned an invalid read-only disk manifest; WebDAV sources are no longer supported")
+		return discoveredSource{}, errors.New("server returned an invalid read-only disk manifest; 512-byte sectors are required (4 KiB disks and WebDAV are not supported)")
+	}
+	if (manifest.SectorBytes != nil && *manifest.SectorBytes != 512) || manifest.DiskBytes%512 != 0 {
+		return discoveredSource{}, errors.New("server must provide a 512-byte-sector disk with aligned size")
 	}
 	return discoveredSource{Kind: "disk", URL: disk.String()}, nil
 }

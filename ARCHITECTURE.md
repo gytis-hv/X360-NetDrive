@@ -41,6 +41,26 @@ a complete extracted copy. The default game layout and collision rules are
 specified in [FRD.md](FRD.md#x360-net-server-iso-folder-layout). The server
 reports excluded files and warnings and uses a library snapshot identifier.
 Changes to the library currently require a server restart and Pi reconnect.
+The same ISO scan recognizes original Xbox XDVDFS images via `default.xbe` and
+projects them under `Games/Original/`, using the XBE certificate title and ID.
+Xbox 360 ISOs continue to use `Games/ISOs/` by default. Generating GOD from
+original Xbox ISOs is unsupported; detecting an image does not establish launchability.
+
+An optional `--god-root` is scanned for existing GOD header and `.data`
+pairs. The server validates SVOD metadata, consecutive parts, declared count
+and total size, and merges their unchanged file-backed nodes into
+`Content/0000000000000000/<TitleID>/<ContentType>/`. It reports malformed
+or duplicate packages; it does not verify digital signatures, hashes or licenses.
+Header and part identities participate in the snapshot. ISO-derived GOD
+generation via `--god true` is separate and takes precedence on path collision.
+The same scan imports standalone STFS content, including arcade games, add-ons
+and title updates, into their native content type directories. `--library-root`
+uses one source directory for both ISO and content scans. Package presence does
+not prove licensing or launch compatibility. Valid ISO and content items are
+ordered by relative source path; the server includes the longest prefix that
+fits the Pi's capacity and reports the first non-fitting item and all later
+items as excluded. Packages and ISO-derived views are kept whole. FAT32 still
+limits each file to 4,294,967,295 bytes.
 
 The server exposes:
 
@@ -48,16 +68,19 @@ The server exposes:
 | --- | --- |
 | `/health` | Readiness and indexing counts. |
 | `/` | JSON manifest with the snapshot disk path, games, exclusions, and warnings. |
-| `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk used by the current HTTP disk path. |
+| `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk with 512-byte logical sectors. |
 
 The disk is generated on demand from the same virtual tree: the server
 constructs partition and FAT metadata and maps data extents to virtual files.
+The manifest declares `sectorBytes: 512`; the snapshot layout version
+distinguishes this geometry from the previous 4 KiB disk.
 Its FAT volume ID is derived from the snapshot; this ID is not proven to be
 the Aurora device ID. Experimental GOD/SVOD projection and its cache are
 optional and do not establish launcher compatibility.
 
 Implementation: [Program.cs](server/src/X360NetDrive.Server/Program.cs),
 [IsoLibrary.cs](server/src/X360NetDrive.Server/Library/IsoLibrary.cs),
+[ExistingGodPackage.cs](server/src/X360NetDrive.Server/God/ExistingGodPackage.cs),
 [DiskEndpoint.cs](server/src/X360NetDrive.Server/Http/DiskEndpoint.cs),
 and [Fat32Disk.cs](server/src/X360NetDrive.Server/Fat/Fat32Disk.cs).
 
@@ -66,8 +89,10 @@ and [Fat32Disk.cs](server/src/X360NetDrive.Server/Fat/Fat32Disk.cs).
 ### Source selection and discovery
 
 The controller checks the selected server manifest for a valid same-origin
-read-only snapshot disk URL. Card-only settings use the same discovery. An
-old snapshot URL is resolved to the server root before discovery. WebDAV
+read-only snapshot disk URL. Card-only settings use the same discovery. A
+512-byte snapshot URL is resolved to the server root before discovery. The Pi
+validates the endpoint and sector size together and rejects 4 KiB-sector
+servers. WebDAV
 profiles remain saved but cannot connect; select an X360 Net Server instead.
 
 ### X360 Net Server disk path
@@ -80,14 +105,15 @@ rather than the Pi, constructs its FAT32 layout.
 
 For the server disk, the bridge first starts a raw NBD export. The
 `x360-nbd-size.py` helper negotiates with that export and rejects an empty,
-non-512-byte-aligned, or oversized source. A second `nbdkit` instance uses
-the NBD plugin and truncate filter to present exactly
-2,199,023,255,040 bytes (2 TiB minus one 512-byte sector). Reads beyond the
+non-512-byte-aligned, or oversized source. A
+second `nbdkit` instance uses the NBD plugin and truncate filter to present
+exactly 2,199,023,255,040 bytes (2 TiB minus one sector). Reads beyond the
 source return zeroes; the original partition and filesystem are not expanded.
-The source is not truncated to fit. This fixed-capacity design remains under
-investigation.
+The source is not truncated to fit. A 4 KiB-sector test disk allowed Xbox
+file reads but an ISO game failed to launch from it, including below 2 TiB.
 
-`nbd-client` connects the padded export to `/dev/nbd0`. The bridge loads
+`nbd-client` connects the padded export to `/dev/nbd0` using the selected
+logical sector size. The bridge loads
 Linux `g_mass_storage` with that block device as a single removable,
 read-only LUN. Its USB serial comes from the Pi's device-tree serial; vendor,
 product, and manufacturer fields are currently fixed in the script. The USB

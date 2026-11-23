@@ -137,12 +137,12 @@ public sealed class Fat32DiskTests
         var boot = await ReadAsync(disk, partitionOffset, SectorSize);
         var fsInfo = await ReadAsync(disk, partitionOffset + SectorSize, SectorSize);
 
-        var mbrBoundary = await ReadAsync(disk, 500, 20);
-        Assert.Equal(mbr[500..512], mbrBoundary[..12]);
+        var mbrBoundary = await ReadAsync(disk, SectorSize - 12, 20);
+        Assert.Equal(mbr[(SectorSize - 12)..], mbrBoundary[..12]);
         Assert.Equal(new byte[8], mbrBoundary[12..]);
 
-        var metadataBoundary = await ReadAsync(disk, partitionOffset + 500, 24);
-        Assert.Equal(boot[500..512], metadataBoundary[..12]);
+        var metadataBoundary = await ReadAsync(disk, partitionOffset + SectorSize - 12, 24);
+        Assert.Equal(boot[(SectorSize - 12)..], metadataBoundary[..12]);
         Assert.Equal(fsInfo[..12], metadataBoundary[12..]);
 
         var layout = await ReadLayoutAsync(disk);
@@ -199,6 +199,37 @@ public sealed class Fat32DiskTests
 
         Assert.Equal(uint.MaxValue, file.Size);
         Assert.True(disk.Length > uint.MaxValue);
+    }
+
+    [Fact]
+    public async Task Fat32Disk_ReadsFileNearTwoTiBCapacity()
+    {
+        var root = new VirtualDirectory("", Modified);
+        for (var index = 0; index < 511; index++)
+            root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
+        var expected = Encoding.ASCII.GetBytes("Near two TiB");
+        root.Add(new MemoryVirtualFile("ZZZ.TXT", expected, Modified));
+        var disk = new Fat32Disk(root);
+        var layout = await ReadLayoutAsync(disk);
+        var entries = ParseDirectory(await ReadClusterAsync(disk, layout, layout.RootCluster));
+        var file = Assert.Single(entries, entry => entry.Name == "ZZZ.TXT");
+        var offset = ClusterOffset(layout, file.Cluster);
+
+        Assert.InRange(offset, Fat32Disk.MaximumDiskBytes - 5L * 1024 * 1024 * 1024, Fat32Disk.MaximumDiskBytes);
+        Assert.Equal(expected, await ReadAsync(disk, offset, expected.Length));
+        Assert.Equal(0x0FFFFFFFu, await ReadFatEntryAsync(disk, layout, file.Cluster) & 0x0FFFFFFF);
+    }
+
+    [Fact]
+    public void Fat32Disk_RejectsLibraryBeyondTwoTiBCapacity()
+    {
+        var root = new VirtualDirectory("", Modified);
+        for (var index = 0; index < 511; index++)
+            root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
+        Assert.True(new Fat32Disk(root).Length < Fat32Disk.MaximumDiskBytes);
+        root.Add(new LengthOnlyVirtualFile("F0511.BIN", uint.MaxValue));
+        var error = Assert.Throws<Fat32CapacityException>(() => new Fat32Disk(root));
+        Assert.Contains("capacity", error.Message);
     }
 
     [Theory]

@@ -4,18 +4,26 @@ X360-NetDrive uses a Raspberry Pi Zero 2 W to expose network-hosted Xbox 360
 content as read-only USB mass storage over Wi-Fi. **X360 Net Server** builds a
 virtual FAT32 disk from an ISO library and streams disk blocks to the Pi using
 the project's HTTP-based protocol; it does not create a full disk image.
+Xbox 360 ISOs appear by default under `Games/ISOs/`, and original Xbox ISOs under
+`Games/Original/`. Existing GOD, arcade and other STFS content packages can
+also be exposed in their native `Content/0000000000000000/` layout.
 
 The current repository supports X360 Net Server only, not generic WebDAV sources.
 Older published artifacts may still contain the WebDAV path.
 
 The Pi exposes one fixed USB drive. Save multiple servers in the control page
 and switch which one backs that drive; simultaneous USB LUNs are not supported.
-The advertised disk capacity is fixed just below 2 TiB across sources; this
-does not expand the source filesystem.
+The server uses 512-byte logical sectors; the Pi advertises a fixed disk just
+under 2 TiB. The server orders ISO and content items by their relative source
+paths and stops before the first item that would exceed capacity; that item and
+all later items are reported as excluded. Padding does not expand the source
+filesystem. Update both components if currently using the 4 KiB-sector version.
 
 It does not sign or license game content. Stock consoles remain subject to
 normal content restrictions. Direct `default.xex` launch has been tested on
-a modified console with XBDM; GOD/SVOD projection is experimental.
+a modified console; one existing GOD game also launched. Other GOD and arcade
+launch compatibility has not been verified.
+Generating GOD/SVOD projections from ISOs is experimental.
 
 ## Documentation
 
