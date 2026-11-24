@@ -16,11 +16,14 @@ public sealed record ExcludedIso(string Source, string Reason);
 public sealed record LibraryWarning(string Source, string Reason);
 public sealed record ImportedGod(string Source, string PackagePath);
 public sealed record ImportedContent(string Source, string PackagePath);
+public sealed record LibraryVolumeInfo(VirtualDirectory Root, LibraryGame[] Games,
+    ImportedGod[] GodPackages, ImportedContent[] ContentPackages);
 
 public sealed class IsoLibrary : IDisposable
 {
     private readonly List<IDisposable> resources;
-    public VirtualDirectory Root { get; }
+    public VirtualDirectory Root => Volumes[0].Root;
+    public IReadOnlyList<LibraryVolumeInfo> Volumes { get; }
     public IReadOnlyList<LibraryGame> Games { get; }
     public IReadOnlyList<ExcludedIso> Excluded { get; }
     public IReadOnlyList<LibraryWarning> Warnings { get; }
@@ -29,11 +32,11 @@ public sealed class IsoLibrary : IDisposable
     public string Snapshot { get; }
     public bool IsSingleIso { get; }
 
-    private IsoLibrary(VirtualDirectory root, LibraryGame[] games, ExcludedIso[] excluded,
+    private IsoLibrary(LibraryVolumeInfo[] volumes, LibraryGame[] games, ExcludedIso[] excluded,
         LibraryWarning[] warnings, ImportedGod[] godPackages, ImportedContent[] contentPackages,
         string snapshot, bool isSingleIso, List<IDisposable> resources)
     {
-        Root = root;
+        Volumes = volumes;
         Games = games;
         Excluded = excluded;
         Warnings = warnings;
@@ -88,9 +91,6 @@ public sealed class IsoLibrary : IDisposable
             var importedGod = new List<ImportedGod>();
             var importedContent = new List<ImportedContent>();
             var godIdentities = new List<LibraryIdentity>();
-            var gameResources = new List<IDisposable[]>();
-            var godResources = new List<IDisposable>();
-            var contentResources = new List<IDisposable>();
             var folderGroups = new Dictionary<string, (int FirstIndex, int Count)>(StringComparer.OrdinalIgnoreCase);
             var tree = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
             VirtualDirectory? content = null;
@@ -227,7 +227,6 @@ public sealed class IsoLibrary : IDisposable
                     identities.Add(new LibraryIdentity(file.SourcePath, file.Length, file.LastModified.UtcTicks, virtualPath));
                     if (file.LastModified > lastModified)
                         lastModified = file.LastModified;
-                    gameResources.Add(god is null ? [file] : [file, god]);
                     resources.Add(file);
                     file = null;
                     if (god is not null)
@@ -287,7 +286,6 @@ public sealed class IsoLibrary : IDisposable
                             if (file.LastModified > lastModified)
                                 lastModified = file.LastModified;
                         }
-                        godResources.Add(package);
                         resources.Add(package);
                         package = null;
                     }
@@ -357,7 +355,6 @@ public sealed class IsoLibrary : IDisposable
                             candidate.LastModified.UtcTicks, $"Content/{packagePath}"));
                         if (candidate.LastModified > lastModified)
                             lastModified = candidate.LastModified;
-                        contentResources.Add(candidate);
                         resources.Add(candidate);
                         candidate = null;
                     }
@@ -401,56 +398,24 @@ public sealed class IsoLibrary : IDisposable
                 var package = importedContent[index];
                 items.Add(new LibraryItem(package.Source, "content", index, [package.PackagePath]));
             }
-            var selection = LibraryCapacity.Select(root, items, Fat32Disk.MaximumDiskBytes);
-            if (selection.IncludedCount < selection.OrderedItems.Length)
-            {
-                if (selection.IncludedCount == 0)
-                    throw new InvalidDataException("The first library item exceeds the 512-byte-sector disk capacity; no items can be exposed.");
-                var included = selection.OrderedItems.Take(selection.IncludedCount).ToArray();
-                var includedGames = included.Where(item => item.Kind == "iso").Select(item => item.Index).ToHashSet();
-                var includedGod = included.Where(item => item.Kind == "god").Select(item => item.Index).ToHashSet();
-                var includedContent = included.Where(item => item.Kind == "content").Select(item => item.Index).ToHashSet();
-                foreach (var item in selection.OrderedItems.Skip(selection.IncludedCount))
-                {
-                    const string reason = "Skipped after the library reached the 512-byte-sector disk capacity.";
-                    logger.LogWarning("Excluded {Source}: {Reason}", item.Source, reason);
-                    excluded.Add(new ExcludedIso(item.Source, reason));
-                }
-                var retained = new HashSet<IDisposable>(ReferenceEqualityComparer.Instance);
-                foreach (var index in includedGames)
-                    foreach (var resource in gameResources[index])
-                        retained.Add(resource);
-                foreach (var index in includedGod)
-                    retained.Add(godResources[index]);
-                foreach (var index in includedContent)
-                    retained.Add(contentResources[index]);
-                for (var index = resources.Count - 1; index >= 0; index--)
-                {
-                    if (retained.Contains(resources[index]))
-                        continue;
-                    resources[index].Dispose();
-                    resources.RemoveAt(index);
-                }
-                games = games.Where((_, index) => includedGames.Contains(index)).ToList();
-                identities = identities.Where((_, index) => includedGames.Contains(index)).ToList();
-                importedGod = importedGod.Where((_, index) => includedGod.Contains(index)).ToList();
-                importedContent = importedContent.Where((_, index) => includedContent.Contains(index)).ToList();
-                var godPrefixes = importedGod.Select(package => package.PackagePath + "/").ToArray();
-                var contentPaths = importedContent.Select(package => package.PackagePath)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                godIdentities.RemoveAll(identity => !contentPaths.Contains(identity.VirtualPath) &&
-                    !godPrefixes.Any(prefix => identity.VirtualPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)));
-                root = selection.Root;
-            }
-            var directoryIdentities = GetDirectoryIdentities(root);
+            var volumes = LibraryCapacity.Split(root, items, Fat32Disk.MaximumDiskBytes);
             string identity = JsonSerializer.Serialize(new
             {
-                Layout = "library-v4-512", includeGod, isoMetadataLayout,
-                Sources = identities, GodSources = godIdentities, Directories = directoryIdentities
+                Layout = "library-v5-volumes", includeGod, isoMetadataLayout,
+                Sources = identities, GodSources = godIdentities,
+                Volumes = volumes.Select(volume => new
+                {
+                    Items = volume.Items.Select(item => new { item.Source, item.Kind, item.Paths }),
+                    Directories = GetDirectoryIdentities(volume.Root)
+                })
             });
             string snapshot = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)))
                 .ToLowerInvariant()[..24];
-            var library = new IsoLibrary(root, games.ToArray(), excluded.ToArray(), warnings.ToArray(),
+            var volumeInfo = volumes.Select(volume => new LibraryVolumeInfo(volume.Root,
+                volume.Items.Where(item => item.Kind == "iso").Select(item => games[item.Index]).ToArray(),
+                volume.Items.Where(item => item.Kind == "god").Select(item => importedGod[item.Index]).ToArray(),
+                volume.Items.Where(item => item.Kind == "content").Select(item => importedContent[item.Index]).ToArray())).ToArray();
+            var library = new IsoLibrary(volumeInfo, games.ToArray(), excluded.ToArray(), warnings.ToArray(),
                 importedGod.ToArray(), importedContent.ToArray(), snapshot, single, resources);
             published = true;
             return library;

@@ -27,9 +27,10 @@ instructions are in [BUILDING.md](BUILDING.md) and
 The server generates the FAT disk and serves it using the HTTP manifest
 and range-read protocol. Generic WebDAV sources are not supported.
 
-The Pi presents one read-only, removable USB logical unit, LUN0. Only one
-source is active at a time; the tested Xbox did not enumerate additional
-LUNs. The Xbox assigns the visible drive name and may change it on reconnect.
+The Pi presents one or more read-only, removable USB mass-storage interfaces,
+each with one LUN. Only one server is active at a time; the tested Xbox did not
+enumerate additional LUNs but did enumerate two distinct interfaces. The Xbox
+assigns visible drive names and may change them on reconnect.
 USB visibility does not prove that a launcher can run every title.
 
 ## Host server
@@ -57,9 +58,10 @@ The same scan imports standalone STFS content, including arcade games, add-ons
 and title updates, into their native content type directories. `--library-root`
 uses one source directory for both ISO and content scans. Package presence does
 not prove licensing or launch compatibility. Valid ISO and content items are
-ordered by relative source path; the server includes the longest prefix that
-fits the Pi's capacity and reports the first non-fitting item and all later
-items as excluded. Packages and ISO-derived views are kept whole. FAT32 still
+ordered by relative source path and split into up to seven volumes. Each
+successive volume has a 64 MiB lower capacity limit. The server
+fails if a single item cannot fit its assigned volume or the volume limit is exceeded. Packages
+and ISO-derived views are kept whole. FAT32 still
 limits each file to 4,294,967,295 bytes.
 
 The server exposes:
@@ -69,6 +71,7 @@ The server exposes:
 | `/health` | Readiness and indexing counts. |
 | `/` | JSON manifest with the snapshot disk path, games, exclusions, and warnings. |
 | `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk with 512-byte logical sectors. |
+| `/exports/<snapshot>/disk-<n>` | A numbered disk in a multi-volume library; listed in the manifest's `disks` array. |
 
 The disk is generated on demand from the same virtual tree: the server
 constructs partition and FAT metadata and maps data extents to virtual files.
@@ -97,8 +100,8 @@ profiles remain saved but cannot connect; select an X360 Net Server instead.
 
 ### X360 Net Server disk path
 
-The controller discovers a snapshot URL from the X360 Net Server manifest.
-`nbdkit`'s curl plugin reads that disk using HTTP byte ranges. The server,
+The controller discovers snapshot URLs from the X360 Net Server manifest.
+`nbdkit`'s curl plugin reads each disk using HTTP byte ranges. The server,
 rather than the Pi, constructs its FAT32 layout.
 
 ### Common NBD and USB stages
@@ -107,18 +110,21 @@ For the server disk, the bridge first starts a raw NBD export. The
 `x360-nbd-size.py` helper negotiates with that export and rejects an empty,
 non-512-byte-aligned, or oversized source. A
 second `nbdkit` instance uses the NBD plugin and truncate filter to present
-exactly 2,199,023,255,040 bytes (2 TiB minus one sector). Reads beyond the
+2,199,023,255,040 bytes (2 TiB minus one sector) for the first volume and
+64 MiB less for each successive volume. Reads beyond the
 source return zeroes; the original partition and filesystem are not expanded.
 The source is not truncated to fit. A 4 KiB-sector test disk allowed Xbox
 file reads but an ISO game failed to launch from it, including below 2 TiB.
 
-`nbd-client` connects the padded export to `/dev/nbd0` using the selected
-logical sector size. The bridge loads
-Linux `g_mass_storage` with that block device as a single removable,
-read-only LUN. Its USB serial comes from the Pi's device-tree serial; vendor,
+`nbd-client` connects each padded export to its own NBD device. For one volume
+the bridge uses `g_mass_storage`; for multiple volumes it uses configfs to
+create a separate read-only mass-storage interface for each device. Its USB
+serial comes from the Pi's device-tree serial; vendor,
 product, and manufacturer fields are currently fixed in the script. The USB
 descriptor serial, FAT volume ID, Xbox drive name, and Aurora device ID are
-distinct concepts and should not be assumed equivalent.
+distinct concepts and should not be assumed equivalent. A 64 MiB difference
+produced distinct Aurora IDs in a two-volume test; identity for three to seven
+volumes and across server switches remains unverified.
 
 Implementation: [x360-netdrive.sh](rpi/scripts/x360-netdrive.sh),
 [x360-nbd-size.py](rpi/scripts/x360-nbd-size.py).
@@ -133,8 +139,8 @@ successfully mounted the disk.
 
 Persistent profiles and the selected server are stored in
 `/boot/firmware/x360-netdrive/servers.json`. The version-1 format retains eight
-legacy assignment fields, but only one assignment is accepted for the fixed
-drive. A sole older assignment maps to LUN0; multiple assignments are reported
+legacy assignment fields, but only one server assignment is accepted. A sole
+older assignment selects that server's volumes; multiple assignments are reported
 as an error. When the file is absent, card settings select the server.
 The runtime `source.conf`, NBD socket, and device list are kept under
 `/run/x360-netdrive`; they are regenerated rather than being the persistent
@@ -198,7 +204,7 @@ verify that the full WebDAV-backed library could be read by the Xbox.
 Further design and validation are needed for:
 
 - Stable Aurora device identity per saved server profile across reboots and
-  source switches. Fixed capacity removes one observed variable, but identity
+  source switches. Per-position capacity removes one observed variable, but identity
   inputs and a reliable mechanism are not yet established.
 - The fixed-capacity and padding approach, FAT32 geometry, large libraries,
   resource usage, and behavior near capacity limits.

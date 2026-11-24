@@ -9,7 +9,7 @@
 <body>
 <main>
   <h1>X360-NetDrive</h1>
-  <p>Saved servers and one fixed USB drive. <a href="/">Refresh status</a></p>
+  <p>Saved servers and USB library volumes. <a href="/">Refresh status</a></p>
   <form method="post" action="/logout" aria-label="Sign out">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <button type="submit">Sign out</button>
@@ -40,7 +40,7 @@
   <section aria-labelledby="servers">
     <h2 id="servers">Saved servers</h2>
     <p>Save multiple servers and mount one at a time. The selected server reconnects automatically at boot.</p>
-    <p>Mounting another server replaces the current source on the same USB device (LUN0).
+    <p>Mounting another server replaces the current USB volumes.
       Stop every game and return to the dashboard first.</p>
     {{range .Servers}}
     <article>
@@ -64,9 +64,9 @@
     <h2 id="drive">USB drive</h2>
     {{if .AssignmentError}}<p class="error" role="alert">{{.AssignmentError}}</p>{{end}}
     <p>Selected server: <strong>{{if .ActiveServer}}{{.ActiveServer}}{{else}}None{{end}}</strong></p>
-    <p>The bridge always uses the same USB identity and LUN0, with no slot renumbering.
-      The Xbox still assigns the drive name. Keep the same folder layout on each server
-      so Aurora's scan path remains usable; a rescan may be needed after switching libraries.</p>
+    <p>Each volume uses a separate USB interface. The Xbox assigns drive names, which
+      can change when volumes or connected devices change. Configure Aurora scan paths
+      for each drive and rescan after switching libraries.</p>
     <form method="post" action="/" aria-label="Unmount server">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label class="choice"><input type="checkbox" name="confirm" value="yes" required> I have stopped using the USB drive (required).</label>

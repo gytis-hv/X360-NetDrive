@@ -315,7 +315,7 @@ func TestAuthenticatedPageEscapesSavedNamesAndLogsWithoutExposingToken(t *testin
 		!strings.Contains(body, "&lt;script&gt;alert") || strings.Contains(body, "<script>") ||
 		strings.Contains(body, testToken) || strings.Contains(body, "name=\"mode\"") ||
 		strings.Contains(body, "name=\"slot\"") || strings.Contains(body, "<select") ||
-		!strings.Contains(body, "Mount server") || !strings.Contains(body, "LUN0") {
+		!strings.Contains(body, "Mount server") || !strings.Contains(body, "separate USB interface") {
 		t.Fatalf("unsafe or outdated page: status=%d", rec.Code)
 	}
 }

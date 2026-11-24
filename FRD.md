@@ -14,7 +14,7 @@ Source code and built releases are to be available on GitHub.
 
 - **FR-01:** The bridge targets a Raspberry Pi Zero 2 W connected to an
   Xbox 360 by USB and to the network by Wi-Fi.
-- **FR-02:** The bridge presents one read-only USB drive. Only one saved source
+- **FR-02:** The bridge presents read-only USB volumes from one selected server. Only one saved source
   is mounted at a time.
 - **FR-03:** The Xbox chooses the drive name, such as `USB0:`. X360-NetDrive
   does not guarantee that name.
@@ -28,7 +28,7 @@ Source code and built releases are to be available on GitHub.
 - **FR-06:** The user provides an X360 Net Server base URL; the Pi discovers
   the server's current disk snapshot without requiring a snapshot URL.
 - **FR-07:** A saved server profile identifies an X360 Net Server source.
-  The selected server's virtual disk is presented as the USB drive.
+  The selected server's virtual disks are presented as USB drives.
 - **FR-08:** X360 Net Server scans a directory of ISO files, constructs the
   virtual FAT disk layout, and serves disk data on demand without creating
   a full extracted copy or disk image.
@@ -110,13 +110,13 @@ The server presents the tree through the virtual FAT disk.
 
 ## 5. Disk capacity and identity
 
-- **FR-18:** The Pi advertises a fixed USB disk of 2 TiB minus one sector
-  with 512-byte logical sectors.
+- **FR-18:** The first Pi USB volume advertises 2 TiB minus one sector; each
+  subsequent volume advertises 64 MiB less, with 512-byte logical sectors.
 - **FR-19:** Smaller source disks are padded with zeroes. This does not enlarge
   their filesystem or usable free space. Oversized or non-sector-aligned
-  sources are rejected rather than truncated. The server includes whole
-  library items in relative-path alphabetical order until the next item would
-  overflow, then reports that item and all subsequent items as excluded.
+  sources are rejected rather than truncated. The server splits whole library
+  items in relative-path alphabetical order across at most seven volumes using
+  their respective limits and fails explicitly if an item or the library cannot fit.
 - **FR-20:** Each saved server profile should have a stable device identity,
   so Aurora can retain separate scan paths for different servers.
 - **FR-21:** A profile's Aurora device ID should remain stable across Pi
@@ -124,9 +124,9 @@ The server presents the tree through the virtual FAT disk.
 - **FR-22:** Switching away from a server and back should restore that
   server's previous Aurora device ID.
 
-FR-20 through FR-22 are agreed targets, not verified behavior. Fixed capacity
-removes one observed cause of ID changes, but the other factors and the
-mechanism for controlling Aurora's identity remain under investigation.
+FR-20 through FR-22 are agreed targets, not verified behavior. A 64 MiB size
+difference produced distinct IDs for two tested volumes, but other factors and
+identity behavior for additional volumes remain under investigation.
 Existing scan paths may need updating when the advertised capacity changes.
 
 ## 6. Setup and security

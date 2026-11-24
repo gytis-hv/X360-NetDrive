@@ -11,13 +11,13 @@ also be exposed in their native `Content/0000000000000000/` layout.
 The current repository supports X360 Net Server only, not generic WebDAV sources.
 Older published artifacts may still contain the WebDAV path.
 
-The Pi exposes one fixed USB drive. Save multiple servers in the control page
-and switch which one backs that drive; simultaneous USB LUNs are not supported.
-The server uses 512-byte logical sectors; the Pi advertises a fixed disk just
-under 2 TiB. The server orders ISO and content items by their relative source
-paths and stops before the first item that would exceed capacity; that item and
-all later items are reported as excluded. Padding does not expand the source
-filesystem. Update both components if currently using the 4 KiB-sector version.
+The Pi connects one selected server and exposes its library as one or more
+read-only USB drives. The server orders ISO and content items by relative source
+path and splits whole items across up to seven volumes, each just under 2 TiB
+with 512-byte logical sectors. Two full-size USB volumes have been enumerated
+and read on Xbox; three to seven interfaces and game launches across volumes
+still require hardware validation. Padding does not expand the source filesystem.
+Update both components for multi-volume libraries.
 
 It does not sign or license game content. Stock consoles remain subject to
 normal content restrictions. Direct `default.xex` launch has been tested on

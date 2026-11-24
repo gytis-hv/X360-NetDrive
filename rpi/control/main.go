@@ -363,7 +363,9 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println(source.URL)
+		for _, address := range source.urls() {
+			fmt.Println(address)
+		}
 		return
 	}
 	if *prepare {

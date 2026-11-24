@@ -172,6 +172,56 @@ func TestDiscoverSourceAcceptsCurrentReadOnlyDiskManifest(t *testing.T) {
 	}
 }
 
+func TestDiscoverSourceValidatesAndPreparesMultipleVolumes(t *testing.T) {
+	const id = "0123456789abcdef01234567"
+	first := "/exports/" + id + "/disk-1"
+	second := "/exports/" + id + "/disk-2"
+	cases := []struct {
+		name, disks string
+		valid       bool
+	}{
+		{"two volumes", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":8192,"sectorBytes":512}]`, first, second), true},
+		{"duplicate", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":8192,"sectorBytes":512}]`, first, first), false},
+		{"foreign origin", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":"http://other.test%s","diskBytes":8192,"sectorBytes":512}]`, first, second), false},
+		{"wrong geometry", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":8192,"sectorBytes":4096}]`, first, second), false},
+		{"wrong primary size", fmt.Sprintf(`[{"disk":%q,"diskBytes":8192,"sectorBytes":512},{"disk":%q,"diskBytes":8192,"sectorBytes":512}]`, first, second), false},
+		{"oversized volume", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":2199023255552,"sectorBytes":512}]`, first, second), false},
+		{"second volume at limit", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":2198956146176,"sectorBytes":512}]`, first, second), true},
+		{"second volume exceeds its limit", fmt.Sprintf(`[{"disk":%q,"diskBytes":4096,"sectorBytes":512},{"disk":%q,"diskBytes":2198956146688,"sectorBytes":512}]`, first, second), false},
+		{"numbered disk without list", `null`, false},
+		{"missing volumes", `[]`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"readOnly":true,"disk":%q,"diskBytes":4096,"sectorBytes":512,"disks":%s}`, first, tc.disks)
+			}))
+			defer server.Close()
+			got, err := discoverSource(context.Background(), server.Client(), server.URL)
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("expected invalid volume manifest to be rejected")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{server.URL + first, server.URL + second}
+			if !reflect.DeepEqual(got.urls(), want) {
+				t.Fatalf("urls = %v, want %v", got.urls(), want)
+			}
+			s := settings{Version: 1, Servers: []savedServer{{ID: "1234567890abcdef", Name: "local", URL: server.URL}},
+				Slots: []string{"1234567890abcdef", "", "", "", "", "", "", ""}}
+			config, err := prepareConfig(context.Background(), s, server.Client())
+			if err != nil || !strings.Contains(config, "SLOT_URLS[2]='"+server.URL+second+"'") {
+				t.Fatalf("config = %q, error = %v", config, err)
+			}
+		})
+	}
+}
+
 func TestDiscoverSourceValidatesDiskGeometry(t *testing.T) {
 	const id = "0123456789abcdef01234567"
 	cases := []struct {

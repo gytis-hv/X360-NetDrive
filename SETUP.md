@@ -72,7 +72,7 @@ Open `http://192.168.1.50:8081/health` and the root URL
 server base URL in step 3, not the snapshot path. Check `excluded` and
 `warnings` before connecting the Pi.
 
-The server exposes one disk using HTTP byte ranges. No padding file is needed. It reads ISO
+The server exposes its disks using HTTP byte ranges. No padding file is needed. It reads ISO
 files without modifying them or creating a full extracted or disk-image copy.
 Keep the source files and the running server unchanged while the Xbox has the disk.
 
@@ -140,12 +140,11 @@ exposed unchanged under the native title ID and content type folders. Their
 header fields are checked, but package hashes, signatures and licenses are not
 validated. Arcade games, add-ons and title updates may require console or
 launcher configuration and suitable licenses; visibility does not prove they
-will launch. The virtual disk must fit the Pi's fixed capacity just under
-2 TiB. ISO games and imported packages are ordered together by relative source
-path, case-insensitively with a case-sensitive tie-breaker. The first item that
-would overflow, and every later item, is excluded rather than partially exposed.
-Check the manifest's `excluded` list and startup logs. If the first valid item
-alone does not fit, the server fails explicitly.
+will launch. ISO games and imported packages are ordered together by relative
+source path, case-insensitively with a case-sensitive tie-breaker, and split
+into whole-item volumes just under 2 TiB. The server fails explicitly if any
+single item cannot fit or the library needs more than seven volumes. Check
+the manifest's `disks`, `excluded`, and startup logs.
 
 ## 2. Flash the Pi image
 
@@ -197,7 +196,7 @@ The page can:
 
 - Show source/USB service status and recent bridge logs.
 - Save named servers, including ones currently offline.
-- Mount a saved server on the fixed USB drive, replacing the current source.
+- Mount a saved server's USB volumes, replacing the current source.
 - Unmount the selected server without deleting saved profiles.
 - Temporarily attach or detach the USB drive.
 
@@ -213,27 +212,33 @@ connection, but the next reconnect or reboot uses the saved selection.
 No selected server means no USB media at boot. Back up this file along
 with your configuration; do not edit it while the control service is running.
 
-Choose a saved server and click **Mount server**. This switches the source behind
-one fixed read-only USB drive, always on LUN0 with the same gadget serial number.
-The tested Xbox ignores additional LUNs, so slot choices and simultaneous
-servers are not supported. The Xbox still assigns the external drive name;
-other connected USB devices can affect that name. Keep the same folder layout
-on each server to reuse Aurora's scan path, and rescan after changing libraries.
+Choose a saved server and click **Mount server**. This replaces all currently
+connected volumes with the selected server's read-only volumes. Each has a
+separate USB interface, not an additional LUN. Simultaneous servers are not
+supported. The Xbox assigns drive names; other connected USB devices and volume
+changes can affect them. Configure Aurora scan paths for each drive and rescan
+after changing libraries.
 Unmount a selected server before deleting its profile.
 
-Update the Pi and server together if using the earlier 4 KiB-sector build.
-The updated Pi rejects 4 KiB-sector servers. Use the server base URL rather
-than an old snapshot disk URL.
+Update the Pi and server together for multi-volume libraries. Older Pi builds
+reject their numbered disk endpoints. The updated Pi also rejects 4 KiB-sector
+servers. Use the server base URL rather than an old snapshot disk URL.
 
-The USB disk reports 2 TiB minus one sector (2,199,023,255,040 bytes) with 512-byte logical
-sectors. The Pi pads smaller source disks with zeroes without
-changing their partitions or increasing their usable filesystem space, and
-rejects larger or non-sector-aligned sources instead of truncating them.
-This fixed capacity may help Aurora recognize a switched drive, but other
-identity factors have not been ruled out. Existing Aurora scan paths may need
-updating once after changing from the previous variable-size disk.
+The first USB disk reports 2 TiB minus one sector (2,199,023,255,040 bytes);
+each subsequent disk reports 64 MiB less than the previous one. All use
+512-byte logical sectors. The server reserves each disk's corresponding limit;
+the Pi pads smaller sources with zeroes without changing their partitions or
+usable filesystem space, and rejects oversized or non-sector-aligned sources
+instead of truncating them. Update the Pi and server together: older servers
+may produce later volumes too large for these limits.
+
+The 64 MiB difference produced distinct Aurora IDs for two tested volumes;
+three to seven distinct IDs and stable identity across server switches remain
+unverified. Existing Aurora scan paths may need updating after capacities change.
 An ISO game failed to launch on the earlier 4 KiB-sector format but launched
-from a 512-byte-sector test disk. Each FAT32 file remains limited to
+from a 512-byte-sector test disk. Two full-size USB volumes have been
+enumerated and read on Xbox; three to seven interfaces and cross-volume launch
+and add-on behavior remain unverified. Each FAT32 file remains limited to
 4,294,967,295 bytes.
 
 **Switching servers briefly reconnects the USB drive.** Stop every game and

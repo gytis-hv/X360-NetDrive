@@ -13,7 +13,7 @@ namespace X360NetDrive.Server.Tests;
 public sealed class IsoLibraryTests
 {
     [Fact]
-    public void LibraryCapacity_StopsAtFirstOverflowInAlphabeticalSourceOrder()
+    public void LibraryCapacity_SplitsWholeItemsInAlphabeticalSourceOrder()
     {
         var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
         var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
@@ -37,19 +37,104 @@ public sealed class IsoLibraryTests
             new LibraryItem("a-arcade", "content", 0, ["Content/arcade"])
         };
 
-        var selection = LibraryCapacity.Select(root, items, 3L * 1024 * 1024 * 1024);
-        Assert.Equal(2, selection.IncludedCount);
-        Assert.Equal(new[] { "a-arcade", "b-iso", "c-god", "d-small" },
-            selection.OrderedItems.Select(item => item.Source));
-        Assert.NotNull(selection.Root.Find("Content/arcade"));
-        Assert.NotNull(selection.Root.Find("Games/IsoGame/default.xex"));
-        Assert.Null(selection.Root.Find("Content/god"));
-        Assert.Null(selection.Root.Find("Content/god.data"));
-        Assert.Null(selection.Root.Find("Content/small"));
-        var exact = new Fat32Disk(selection.Root).Length;
-        Assert.Equal(2, LibraryCapacity.Select(root, items, exact).IncludedCount);
-        Assert.Equal(1, LibraryCapacity.Select(root, items, exact - Fat32Disk.SectorSize).IncludedCount);
-        Assert.Equal(4, LibraryCapacity.Select(root, items, Fat32Disk.MaximumDiskBytes).IncludedCount);
+        var volumes = LibraryCapacity.Split(root, items, 3L * 1024 * 1024 * 1024);
+        Assert.Equal(2, volumes.Length);
+        Assert.Equal(new[] { "a-arcade", "b-iso" }, volumes[0].Items.Select(item => item.Source));
+        Assert.Equal(new[] { "c-god", "d-small" }, volumes[1].Items.Select(item => item.Source));
+        Assert.NotNull(volumes[0].Root.Find("Content/arcade"));
+        Assert.NotNull(volumes[0].Root.Find("Games/IsoGame/default.xex"));
+        Assert.Null(volumes[0].Root.Find("Content/god"));
+        Assert.Null(volumes[0].Root.Find("Content/god.data"));
+        Assert.NotNull(volumes[1].Root.Find("Content/god"));
+        Assert.NotNull(volumes[1].Root.Find("Content/god.data/Data0000"));
+        Assert.NotNull(volumes[1].Root.Find("Content/small"));
+        var exact = new Fat32Disk(volumes[0].Root).Length;
+        Assert.Equal(2, LibraryCapacity.Split(root, items, exact)[0].Items.Length);
+        Assert.Single(LibraryCapacity.Split(root, items, exact - Fat32Disk.SectorSize)[0].Items);
+        Assert.Single(LibraryCapacity.Split(root, items, Fat32Disk.MaximumDiskBytes));
+        Assert.Contains("maximum of 1", Assert.Throws<InvalidDataException>(() =>
+            LibraryCapacity.Split(root, items, 3L * 1024 * 1024 * 1024, 1)).Message);
+        Assert.Contains("a-arcade", Assert.Throws<InvalidDataException>(() =>
+            LibraryCapacity.Split(root, items, 1024)).Message);
+    }
+
+    [Fact]
+    public void LibraryCapacity_AllowsSevenVolumesAndRejectsAnEighth()
+    {
+        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
+        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
+        root.Add(games);
+        var items = new List<LibraryItem>();
+        for (var index = 0; index < 8; index++)
+        {
+            var name = $"game{index}";
+            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
+            game.Add(new SparseVirtualFile("default.xex", 1536L * 1024 * 1024));
+            games.Add(game);
+            items.Add(new LibraryItem(name, "iso", index, [$"Games/{name}"]));
+        }
+        const long capacity = 3L * 1024 * 1024 * 1024;
+        var seven = LibraryCapacity.Split(root, items.Take(7), capacity);
+        Assert.Equal(7, seven.Length);
+        Assert.All(seven, volume => Assert.Single(volume.Items));
+        Assert.Contains("maximum of 7", Assert.Throws<InvalidDataException>(() =>
+            LibraryCapacity.Split(root, items, capacity)).Message);
+    }
+
+    [Fact]
+    public void LibraryCapacity_ReservesEachLaterVolumesAdvertisedSize()
+    {
+        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
+        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
+        root.Add(games);
+        var items = new List<LibraryItem>();
+        for (var index = 0; index < 3; index++)
+        {
+            var name = $"game{index}";
+            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
+            game.Add(new SparseVirtualFile("default.xex", (index == 0 ? 2L : 1L) * 1024 * 1024 * 1024));
+            games.Add(game);
+            items.Add(new LibraryItem(name, "iso", index, [$"Games/{name}"]));
+        }
+        var twoGames = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
+        var remainingGames = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
+        remainingGames.Add(games.Find("game1")!);
+        remainingGames.Add(games.Find("game2")!);
+        twoGames.Add(remainingGames);
+        const long step = 64L * 1024 * 1024;
+        var limit = new Fat32Disk(twoGames).Length + step;
+
+        var exact = LibraryCapacity.Split(root, items, limit);
+        Assert.Equal(2, exact.Length);
+        Assert.Equal(new[] { "game1", "game2" }, exact[1].Items.Select(item => item.Source));
+
+        var below = LibraryCapacity.Split(root, items, limit - Fat32Disk.SectorSize);
+        Assert.Equal(3, below.Length);
+        Assert.Equal(new[] { "game0", "game1", "game2" }, below.SelectMany(volume => volume.Items).Select(item => item.Source));
+        Assert.All(below, volume => Assert.Single(volume.Items));
+        for (var index = 0; index < below.Length; index++)
+            Assert.True(new Fat32Disk(below[index].Root).Length <= limit - Fat32Disk.SectorSize - index * step);
+    }
+
+    [Fact]
+    public void LibraryCapacity_RejectsItemTooLargeForItsAssignedVolume()
+    {
+        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
+        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
+        root.Add(games);
+        var items = new List<LibraryItem>();
+        foreach (var (name, size) in new[] { ("small", 128L * 1024 * 1024), ("large", 2L * 1024 * 1024 * 1024) })
+        {
+            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
+            game.Add(new SparseVirtualFile("default.xex", size));
+            games.Add(game);
+            items.Add(new LibraryItem(name == "small" ? "a" : "b", "iso", items.Count, [$"Games/{name}"]));
+        }
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            LibraryCapacity.Split(root, items, 2L * 1024 * 1024 * 1024 + 20L * 1024 * 1024));
+        Assert.Contains("volume 2", error.Message);
+        Assert.Contains(": b", error.Message);
     }
 
     [Fact]

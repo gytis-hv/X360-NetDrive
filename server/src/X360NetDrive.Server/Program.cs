@@ -19,10 +19,14 @@ if (!string.IsNullOrWhiteSpace(libraryRoot) &&
 using var library = await IsoLibrary.OpenAsync(builder.Configuration["iso"], libraryRoot ?? builder.Configuration["iso-root"],
     builder.Configuration["title"], includeGod, cacheDirectory, app.Logger, isoMetadataLayout: isoMetadataLayout,
     godRoot: libraryRoot ?? builder.Configuration["god-root"]);
-var root = library.Root;
 var snapshot = library.Snapshot;
-var disk = new Fat32Disk(root, "X360NET", Convert.ToUInt32(snapshot[..8], 16));
-var exportPath = $"/exports/{snapshot}/disk";
+var disks = library.Volumes.Select((volume, index) => new
+{
+    Volume = volume,
+    Disk = new Fat32Disk(volume.Root, "X360NET", Convert.ToUInt32(snapshot[..8], 16) ^ (uint)index),
+    Path = $"/exports/{snapshot}/{(library.Volumes.Count == 1 ? "disk" : $"disk-{index + 1}")}"
+}).ToArray();
+var firstDisk = disks[0];
 var singleGame = library.Games.Count == 1 ? library.Games[0] : null;
 app.UseExceptionHandler(handler => handler.Run(async context =>
 {
@@ -40,16 +44,22 @@ app.MapGet("/", () => Results.Json(new
 {
     Title = singleGame?.Title ?? (library.Games.Count == 0 ? "GOD library" : "ISO library"),
     TitleId = singleGame?.TitleId, MediaId = singleGame?.MediaId,
-    Disk = exportPath, DiskBytes = disk.Length, SectorBytes = Fat32Disk.SectorSize,
+    Disk = firstDisk.Path, DiskBytes = firstDisk.Disk.Length, SectorBytes = Fat32Disk.SectorSize,
+    Disks = disks.Select(entry => new
+    {
+        Disk = entry.Path, DiskBytes = entry.Disk.Length, SectorBytes = Fat32Disk.SectorSize,
+        entry.Volume.Games, entry.Volume.GodPackages, entry.Volume.ContentPackages
+    }),
     LaunchPath = singleGame?.LaunchPath, GodPackage = singleGame?.GodPackage,
     Games = library.Games, GodPackages = library.GodPackages, ContentPackages = library.ContentPackages,
     Excluded = library.Excluded, Warnings = library.Warnings,
     IsoMetadataLayout = isoMetadataLayout,
     ReadOnly = true
 }));
-app.MapMethods(exportPath, ["GET", "HEAD"], () => DiskEndpoint.Read(disk, snapshot, exportPath));
-app.Logger.LogInformation("Ready: {Games} ISO(s), {GodPackages} GOD package(s), {ContentPackages} content package(s), {Excluded} excluded, {Warnings} warnings, virtual disk {Bytes} bytes at {DiskPath}",
-    library.Games.Count, library.GodPackages.Count, library.ContentPackages.Count, library.Excluded.Count, library.Warnings.Count, disk.Length, exportPath);
+foreach (var entry in disks)
+    app.MapMethods(entry.Path, ["GET", "HEAD"], () => DiskEndpoint.Read(entry.Disk, snapshot, entry.Path));
+app.Logger.LogInformation("Ready: {Games} ISO(s), {GodPackages} GOD package(s), {ContentPackages} content package(s), {Excluded} excluded, {Warnings} warnings, {Volumes} virtual disk(s)",
+    library.Games.Count, library.GodPackages.Count, library.ContentPackages.Count, library.Excluded.Count, library.Warnings.Count, disks.Length);
 await app.RunAsync();
 
 public partial class Program;

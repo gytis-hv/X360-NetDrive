@@ -30,12 +30,28 @@ elif [ "$command" = nmcli ] && [ "${1:-}" = --wait ] && [ "${FAIL_WIFI:-0}" = 1 
 elif [ "$command" = nbd-client ]; then
     exit "${NBD_CLIENT_STATUS:-0}"
 elif [ "$command" = nbd-size ]; then
+    if [ "${NBD_SIZE_FAIL_RAW:-}" = "$1" ]; then exit 42; fi
     exit "${NBD_SIZE_STATUS:-0}"
 elif [ "$command" = control ]; then
-    case "$2" in
-        http://*|https://*) printf '%s\\n' "$2" ;;
-        *) echo "server URL must be HTTP(S)" >&2; exit 1 ;;
-    esac
+    if [ -n "${FAKE_CONTROL_URLS:-}" ]; then
+        printf '%s\\n' "$FAKE_CONTROL_URLS"
+    else
+        case "$2" in
+            http://*|https://*) printf '%s\\n' "$2" ;;
+            *) echo "server URL must be HTTP(S)" >&2; exit 1 ;;
+        esac
+    fi
+elif [ "$command" = mkdir ] && [ "${FAKE_GADGET:-0}" = 1 ]; then
+    /bin/mkdir "$@"
+    if [ "$1" = "$USB_GADGET" ]; then
+        /bin/mkdir "$1/functions" "$1/configs" "$1/strings"
+        touch "$1/idVendor" "$1/idProduct" "$1/bcdUSB" "$1/UDC"
+    elif [[ "$1" = "$USB_GADGET/functions/mass_storage."* ]]; then
+        /bin/mkdir "$1/lun.0"
+        touch "$1/lun.0/ro" "$1/lun.0/removable" "$1/lun.0/file"
+    elif [ "$1" = "$USB_GADGET/configs/c.1" ]; then
+        /bin/mkdir "$1/strings"
+    fi
 fi
 """
         )
@@ -164,6 +180,45 @@ fi
         self.assertLess(calls.index("control --discover-server http://server.test/"),
                         next(i for i, line in enumerate(calls) if line.startswith("nbdkit ")))
 
+    def test_card_server_discovers_and_connects_all_volumes(self):
+        self.config.write_text('SERVER_URL="http://server.test/"\n')
+        self.env["FAKE_CONTROL_URLS"] = "http://server.test/disk-1\nhttp://server.test/disk-2"
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertTrue(any("curl http://server.test/disk-1" in line for line in calls))
+        self.assertTrue(any("curl http://server.test/disk-2" in line for line in calls))
+        self.assertEqual((self.root / "state" / "devices").read_text(), "/dev/nbd0\n/dev/nbd1\n")
+
+    def test_seven_volumes_use_distinct_aligned_capacities_and_validate_sources(self):
+        self.config.write_text('SERVER_URL="http://server.test/"\n')
+        self.env["FAKE_CONTROL_URLS"] = "\n".join(
+            f"http://server.test/disk-{index}" for index in range(1, 8)
+        )
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        capacities = [2199023255040 - index * 64 * 1024 * 1024 for index in range(7)]
+        for index, capacity in enumerate(capacities, 1):
+            raw = self.root / "state" / f"nbd{index}-raw.sock"
+            size_check = f"nbd-size {raw} {capacity}"
+            padded = f"nbdkit --filter=truncate -U /tmp/nbd{index}.sock nbd socket={raw} truncate={capacity}"
+            client = f"nbd-client -unix /tmp/nbd{index}.sock /dev/nbd{index - 1} -b 512"
+            self.assertLess(calls.index(size_check), calls.index(padded))
+            self.assertLess(calls.index(padded), calls.index(client))
+
+    def test_oversized_later_volume_is_not_padded_or_attached(self):
+        self.config.write_text('SERVER_URL="http://server.test/"\n')
+        self.env["FAKE_CONTROL_URLS"] = "http://server.test/disk-1\nhttp://server.test/disk-2"
+        self.env["NBD_SIZE_FAIL_RAW"] = str(self.root / "state" / "nbd2-raw.sock")
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 42, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512", calls)
+        self.assertIn(f"nbd-size {self.env['NBD_SIZE_FAIL_RAW']} 2198956146176", calls)
+        self.assertFalse(any("/tmp/nbd2.sock" in line for line in calls))
+        self.assertFalse(any("g_mass_storage" in line for line in calls))
+
     def test_empty_managed_assignments_do_not_connect_or_attach_drives(self):
         state = self.root / "state"
         state.mkdir()
@@ -184,24 +239,47 @@ fi
         for mapping in (
             "SLOT_TYPES[7]=disk\nSLOT_URLS[7]='http://server.test/disk'\n",
             "SLOT_TYPES[1]=disk\nSLOT_URLS[1]='http://server.test/disk'\n"
-            "SLOT_TYPES[2]=disk\nSLOT_URLS[2]='http://other.test/disk'\n",
+            "SLOT_TYPES[3]=disk\nSLOT_URLS[3]='http://other.test/disk'\n",
         ):
             (state / "source.conf").write_text(
                 "MANAGED_SLOTS=1\nSLOT_TYPES=()\nSLOT_URLS=()\n" + mapping
             )
             result = self.run_action("--source-only")
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Invalid fixed-drive mapping", result.stderr)
+            self.assertIn("Invalid volume mapping", result.stderr)
             self.assertFalse((state / "devices").exists())
             self.assertEqual(self.calls.read_text(), "")
 
-    def test_usb_attach_rejects_multiple_sources_instead_of_exposing_extra_luns(self):
+    def test_multiple_volumes_use_separate_devices_and_usb_interfaces(self):
         state = self.root / "state"
         state.mkdir()
-        (state / "devices").write_text("/dev/nbd0\n/dev/nbd1\n")
+        (state / "source.conf").write_text(
+            "MANAGED_SLOTS=1\nSLOT_TYPES=()\nSLOT_URLS=()\n"
+            "SLOT_TYPES[1]=disk\nSLOT_URLS[1]='http://server.test/disk-1'\n"
+            "SLOT_TYPES[2]=disk\nSLOT_URLS[2]='http://server.test/disk-2'\n"
+        )
+        result = self.run_action("--source-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((state / "devices").read_text(), "/dev/nbd0\n/dev/nbd1\n")
+        calls = self.calls.read_text().splitlines()
+        self.assertIn("nbd-client -unix /tmp/nbd1.sock /dev/nbd0 -b 512", calls)
+        self.assertIn("nbd-client -unix /tmp/nbd2.sock /dev/nbd1 -b 512", calls)
+        serial = self.root / "serial"
+        serial.write_bytes(b"test-serial\0")
+        gadget = self.root / "gadget"
+        controllers = self.root / "udc"
+        controllers.mkdir()
+        (controllers / "test-udc").touch()
+        self.env.update(USB_SERIAL_FILE=str(serial), USB_GADGET=str(gadget),
+                        USB_UDC_DIR=str(controllers), FAKE_GADGET="1")
         result = self.run_action("--usb-attach")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Exactly one source", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((gadget / "UDC").read_text(), "test-udc")
+        for index in (1, 2):
+            function = gadget / "functions" / f"mass_storage.{index}"
+            self.assertEqual((function / "lun.0" / "file").read_text(), f"/dev/nbd{index - 1}")
+            self.assertEqual((function / "lun.0" / "ro").read_text(), "1")
+            self.assertTrue((gadget / "configs" / "c.1" / f"mass_storage.{index}").is_symlink())
         self.assertNotIn("g_mass_storage", self.calls.read_text())
 
     def test_disconnect_surfaces_device_check_failure_and_keeps_state(self):

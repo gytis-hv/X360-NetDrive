@@ -44,7 +44,7 @@ func (s settings) activeServerID() (string, error) {
 }
 
 var serverIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
-var diskPathPattern = regexp.MustCompile(`^/exports/[0-9a-f]{24}/disk$`)
+var diskPathPattern = regexp.MustCompile(`^/exports/[0-9a-f]{24}/disk(?:-[1-7])?$`)
 
 func validateServerURL(address string) (*url.URL, error) {
 	if len(address) > 2048 || strings.ContainsAny(address, "\r\n\t\x00") {
@@ -145,8 +145,19 @@ func saveSettings(path string, s settings) error {
 }
 
 type discoveredSource struct {
-	Kind string
-	URL  string
+	Kind       string
+	URL        string
+	Additional [6]string
+}
+
+func (source discoveredSource) urls() []string {
+	urls := []string{source.URL}
+	for _, address := range source.Additional {
+		if address != "" {
+			urls = append(urls, address)
+		}
+	}
+	return urls
 }
 
 func discoveryClient() *http.Client {
@@ -188,10 +199,11 @@ func discoverSource(ctx context.Context, client *http.Client, address string) (d
 		return discoveredSource{}, errors.New("expected an X360 Net Server manifest; WebDAV sources are no longer supported")
 	}
 	var manifest struct {
-		Disk        string `json:"disk"`
-		DiskBytes   int64  `json:"diskBytes"`
-		ReadOnly    bool   `json:"readOnly"`
-		SectorBytes *int   `json:"sectorBytes"`
+		Disk        string          `json:"disk"`
+		DiskBytes   int64           `json:"diskBytes"`
+		ReadOnly    bool            `json:"readOnly"`
+		SectorBytes *int            `json:"sectorBytes"`
+		Disks       json.RawMessage `json:"disks"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&manifest); err != nil {
 		return discoveredSource{}, fmt.Errorf("invalid server manifest (WebDAV sources are no longer supported): %w", err)
@@ -199,13 +211,51 @@ func discoverSource(ctx context.Context, client *http.Client, address string) (d
 	disk, err := base.Parse(manifest.Disk)
 	if manifest.Disk == "" || err != nil || disk.Scheme != base.Scheme || disk.Host != base.Host ||
 		disk.User != nil || !diskPathPattern.MatchString(disk.Path) ||
-		disk.RawQuery != "" || disk.Fragment != "" || !manifest.ReadOnly || manifest.DiskBytes <= 0 {
+		disk.RawQuery != "" || disk.Fragment != "" || !manifest.ReadOnly || manifest.DiskBytes <= 0 ||
+		manifest.DiskBytes > 2199023255040 {
 		return discoveredSource{}, errors.New("server returned an invalid read-only disk manifest; 512-byte sectors are required (4 KiB disks and WebDAV are not supported)")
 	}
 	if (manifest.SectorBytes != nil && *manifest.SectorBytes != 512) || manifest.DiskBytes%512 != 0 {
 		return discoveredSource{}, errors.New("server must provide a 512-byte-sector disk with aligned size")
 	}
-	return discoveredSource{Kind: "disk", URL: disk.String()}, nil
+	result := discoveredSource{Kind: "disk", URL: disk.String()}
+	if len(manifest.Disks) == 0 {
+		if strings.HasSuffix(disk.Path, "/disk") {
+			return result, nil
+		}
+		return discoveredSource{}, errors.New("numbered disks require a complete volume manifest")
+	}
+	var volumes []struct {
+		Disk        string `json:"disk"`
+		DiskBytes   int64  `json:"diskBytes"`
+		SectorBytes *int   `json:"sectorBytes"`
+	}
+	if err := json.Unmarshal(manifest.Disks, &volumes); err != nil || len(volumes) < 1 || len(volumes) > 7 {
+		return discoveredSource{}, errors.New("server must provide between one and seven valid disk volumes")
+	}
+	prefix := disk.Path[:strings.LastIndex(disk.Path, "/")+1]
+	for index, volume := range volumes {
+		maximumBytes := int64(2199023255040) - int64(index)*64*1024*1024
+		volumeURL, err := base.Parse(volume.Disk)
+		expectedPath := prefix + "disk"
+		if len(volumes) > 1 {
+			expectedPath = prefix + fmt.Sprintf("disk-%d", index+1)
+		}
+		if volume.Disk == "" || err != nil || volumeURL.Scheme != base.Scheme || volumeURL.Host != base.Host ||
+			volumeURL.User != nil || volumeURL.Path != expectedPath || volumeURL.RawQuery != "" ||
+			volumeURL.Fragment != "" || volume.DiskBytes <= 0 || volume.DiskBytes > maximumBytes ||
+			volume.DiskBytes%512 != 0 || volume.SectorBytes == nil || *volume.SectorBytes != 512 {
+			return discoveredSource{}, fmt.Errorf("invalid 512-byte disk volume %d (maximum %d bytes)", index+1, maximumBytes)
+		}
+		if index == 0 {
+			if volumeURL.String() != result.URL || volume.DiskBytes != manifest.DiskBytes {
+				return discoveredSource{}, errors.New("primary disk does not match the first volume")
+			}
+		} else {
+			result.Additional[index-1] = volumeURL.String()
+		}
+	}
+	return result, nil
 }
 
 func prepareConfig(ctx context.Context, s settings, client *http.Client) (string, error) {
@@ -225,8 +275,10 @@ func prepareConfig(ctx context.Context, s settings, client *http.Client) (string
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", server.Name, err)
 		}
-		config += fmt.Sprintf("SLOT_TYPES[1]=%s\nSLOT_URLS[1]=%s\n",
-			shellQuote(source.Kind), shellQuote(source.URL))
+		for index, address := range source.urls() {
+			config += fmt.Sprintf("SLOT_TYPES[%d]=%s\nSLOT_URLS[%d]=%s\n",
+				index+1, shellQuote(source.Kind), index+1, shellQuote(address))
+		}
 	}
 	return config, nil
 }
