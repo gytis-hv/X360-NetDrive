@@ -16,8 +16,10 @@ Configure the host firewall to allow the Pi to reach the server, and keep
 the server running. Generic WebDAV folders are not supported.
 
 Build or obtain the .NET 10 server; see [Building and testing](BUILDING.md).
-The following examples show library options. To use the Pi, also enable
-[server-controlled selection](#server-controlled-selection).
+The following examples show library options and server-only inspection. They
+do not enable the Pi control page on their own. To use the Pi, start the server
+with [normal selection](#server-controlled-selection) or the experimental
+[automatic library](#automatic-god-library) options instead.
 The following starts the source project from the repository root on Windows:
 
 ```powershell
@@ -55,7 +57,8 @@ Replace the ISO path and host LAN address. Keep the process running. The host
 must have access to the ISO files and the Pi must be able to reach the port.
 The server scans recursively for `.iso` files, ignores other files and does
 not follow symbolic links or junctions. Unsupported or locked ISOs are
-excluded and reported; startup fails if no supported ISO or GOD package can be exposed.
+excluded and reported; startup fails if no supported ISO or content package can
+be exposed.
 
 For one ISO, use `--iso "D:\Xbox360\Game.iso"` instead of `--iso-root`.
 `--iso` can also name a directory containing exactly one immediate ISO.
@@ -69,9 +72,12 @@ add-ons, and title updates).
 
 Open `http://192.168.1.50:8081/health` and the root URL
 `http://192.168.1.50:8081/`. The root response contains `games`, `godPackages`, `contentPackages`, `excluded`,
-`warnings`, `sectorBytes` (512), and a `disk` path such as
+`warnings`, `sectorBytes` (512 for these examples), and a `disk` path such as
 `/exports/<snapshot>/disk`. Check `excluded` and
-`warnings` before connecting the Pi.
+`warnings` before connecting the Pi. In normal selection mode the initial disk
+is empty; `/catalog` lists selectable games, and applying a selection creates
+the disk used by the Pi. In automatic mode the initial disk represents the
+automatic defaults, not necessarily every conflicting version.
 
 The server exposes its disks using HTTP byte ranges. No padding file is needed. It reads ISO
 files without modifying them or creating a full extracted or disk-image copy.
@@ -213,8 +219,8 @@ Use the same control token setup described below:
 In `/control`, non-conflicting versions say **Automatically included**.
 Installer discs remain available alongside directly exposed content. Generated
 GOD packages for generic expansion installers and explicitly named install discs
-use a source-derived title ending in `[Installer]`, with locale tags removed
-and long names truncated to fit. Existing GOD packages retain their original
+use a source-derived title ending in `[Installer]`, with recognized parenthesized
+locale tags removed and long names truncated to fit. Existing GOD packages retain their original
 metadata. Aurora may retain a cached older title until its catalog is refreshed.
 Running an installer may write to Xbox storage and requires a compatible game
 version; it does not change the read-only ISO.
@@ -224,6 +230,10 @@ The **Active** and **With conflicts** filters describe configured choices, not
 proof that the Xbox has mounted them. No option change submits the form.
 Stale saved choices are reported for review. Restarting/scanning the server
 does not itself reconnect USB; apply the choices before using a new snapshot.
+The current page has no disconnect button in this mode. To physically disconnect,
+stop using the drive and shut down the Xbox before unplugging the Pi's USB cable.
+The saved selection is retained and can be recreated when the Pi starts again
+and the server is available.
 
 Duplicate handling is deliberately conservative:
 
@@ -270,9 +280,10 @@ unverified. Stock-console content restrictions are unchanged.
 ### Server-controlled selection
 
 The server hosts the selection page; the Pi runs an agent rather than a web
-page. Configure the same unique random token (32–128 ASCII letters, digits,
-underscores or hyphens) in the Pi bootfs `x360-admin-token.txt` and in a
-private file on the server. Use a securely generated token, for example
+page. This section describes normal selection mode; automatic mode has different
+empty-selection behavior as described above. Configure the same unique random
+token (32–128 ASCII letters, digits, underscores or hyphens) in the Pi bootfs
+`x360-admin-token.txt` and in a private file on the server. Use a securely generated token, for example
 `openssl rand -hex 32`, and restrict access to both files.
 
 Start the server with selection mode and the host address reachable by the Pi:
@@ -342,8 +353,10 @@ selection in its cache (`--selection-state` overrides its path); the Pi also
 stores it for source reconnects. Changes to the host library still require
 restarting the server and reconnecting the Pi. If a previously selected game
 disappears, update the selection before reconnecting.
-To disconnect the drive, clear the selection and apply it. To reconnect,
-select games and apply the selection again.
+In normal selection mode, to disconnect the drive, clear the selection and apply
+it. On success, this clears both the server's saved game selection and the Pi's
+saved source. To reconnect, select games and apply the selection again. The
+page has no separate button to disconnect while retaining the saved selection.
 
 The shared token protects the control endpoints, not the disk, catalog or
 selection APIs. HTTP sends the token in cleartext, including on the local
@@ -364,7 +377,14 @@ or launches every game.
 ## 2. Flash the Pi image
 
 Build a public image using [Building and testing](BUILDING.md), or download a
-release and verify its SHA-256 using `SHA256SUMS.txt`. Decompress `.img.xz`
+[release](https://github.com/gytis-hv/X360-NetDrive/releases/tag/v0.5.0-alpha.1)
+and verify its SHA-256 using `SHA256SUMS.txt`. On Linux, with all three archives
+and `SHA256SUMS.txt` in the same directory, run `sha256sum --check SHA256SUMS.txt`.
+On Windows, run `Get-FileHash .\x360-netdrive-rpi-zero2w.img.xz -Algorithm SHA256`
+in PowerShell and compare its hash with the image entry in `SHA256SUMS.txt`;
+repeat for each downloaded server archive. Checksums detect corruption but do
+not authenticate downloads if an attacker can replace both files. Obtain them
+from the official release page over HTTPS. Decompress `.img.xz`
 to `.img` if your imager does not support `.xz`. Public images have no
 interactive login or SSH; a separate private debug build can enable them.
 Never publish debug images containing your account or distribute credentials.
@@ -423,9 +443,10 @@ Each FAT32 file remains limited to 4,294,967,295 bytes.
    launch was tested on a modified Xbox with XBDM; the bridge does not override
    stock-console restrictions.
 
-For an XBDM client, the server manifest's `games[].launchPath` identifies the
-virtual executable. After confirming the Xbox's current USB index, an example
-command is:
+For an XBDM client using the extracted ISO view, the server manifest's
+`games[].launchPath` identifies the virtual executable. In selection mode,
+the game must also be included in the currently applied selection. After
+confirming the Xbox's current USB index, an example command is:
 
 ```text
 magicboot title="USB0:\Games\ISOs\My Game [12345678][9ABCDEF0]\default.xex" directory="USB0:\Games\ISOs\My Game [12345678][9ABCDEF0]"
@@ -433,6 +454,9 @@ magicboot title="USB0:\Games\ISOs\My Game [12345678][9ABCDEF0]\default.xex" dire
 
 `xbeinfo running` and `getexecstate` can help confirm which executable is
 running; acceptance of a launch command alone does not prove a game started.
+In GOD-only and automatic modes, `launchPath` instead points to a generated
+package header, not a directly launchable `default.xex`; this command does not
+apply.
 
 The image uses a read-only root overlay to reduce SD-card write exposure, but
 it is not a guarantee against corruption or data loss. Shut down cleanly when
@@ -442,11 +466,15 @@ write to the boot partition and weaken this protection.
 ## Updating content
 
 Do not change source files or the virtual layout while the Xbox is using it.
-Stop using the disk and disconnect the bridge first.
+Stop using the disk and disconnect it first: in normal selection mode, apply an
+empty selection; in automatic mode, shut down the Xbox and unplug the Pi as
+described above. Update the ISOs or server options, then restart the server.
 
-Update the ISOs or server options, restart the server, then confirm the Xbox
-is idle and mount the selection again on the server control page. Legacy
-card-only setups discover the new snapshot when the bridge restarts.
+If the Pi was unplugged, reconnect it before using the control page; it will
+attempt to recreate its saved selection when it starts. Wait for the server to
+finish indexing, review missing games or conflicts, and, once the Xbox is idle,
+apply the desired selection on the control page. Old card-configured server
+URLs are not used by the current Pi agent.
 
 The simplest way to change the Pi configuration is to power it down after
 disconnecting, edit `x360-netdrive.txt` on the card's `bootfs`, safely eject
@@ -457,9 +485,12 @@ actively reading it.
 
 - **No Wi-Fi:** check 2.4 GHz availability, country code, credentials, and
   Bash escaping. Wi-Fi setup retries independently of the USB bridge.
-- **No drive:** check the host server is running and reachable from the Pi,
-  the configured server URL, the data cable and Pi USB port, and the Xbox's
-  current USB drive index. Inspect `/health`, `excluded`, and `warnings`.
+- **No drive:** a fresh Pi has no mounted selection. Check that the server has
+  finished indexing, the shared token matches, and a selection was applied.
+  Check `/control` for agent and service errors, and confirm the server's
+  `--public-url` is reachable from the Pi. Check the data cable, Pi USB port,
+  Xbox drive index and local firewall; use `--pi-url` if discovery fails.
+  Inspect `/health`, `excluded`, and `warnings`.
 - **Missing or incorrectly named ISO:** inspect the server's manifest and logs;
   locked or unsupported images are excluded, and title fallback is reported.
 - **Game does not start:** USB enumeration is not proof of game compatibility.
@@ -471,7 +502,15 @@ For deeper diagnosis, build the private `HEADLESS_DEBUG=1` image described in
 `bootfs/x360-debug.log` about every minute after startup, capped at 128 KiB.
 Find the Pi's IP in your router or on HDMI and use the account created during
 the build. The log can contain SSIDs and local network details; treat it as
-private. It does not copy the settings file. Do not expose SSH to the internet.
+private. It does not copy the settings file. For agent and source errors, use
+the debug image's SSH account to inspect the relevant journal:
+
+```bash
+sudo journalctl -b --no-pager -u x360-netdrive-control.service -u x360-netdrive-source.service -u x360-netdrive.service
+```
+
+The periodic snapshot does not include every agent or source log. Do not expose
+SSH to the internet.
 To stop periodic snapshots temporarily, use
 `sudo systemctl disable --now x360-netdrive-diagnostics.timer`; with the root
 overlay this lasts until reboot. Rebuild without debug mode to disable it in

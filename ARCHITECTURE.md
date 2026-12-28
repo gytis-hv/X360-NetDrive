@@ -1,9 +1,8 @@
 # X360-NetDrive architecture
 
-This document describes the current repository implementation, including
-uncommitted work. It is not a description of every published image. The
-[functional requirements](FRD.md) describe the agreed X360 Net Server-only
-direction. Build and operating
+This document describes the implementation in the current repository revision,
+not every published image. The [functional requirements](FRD.md) include
+product targets as well as current behavior. Build and operating
 instructions are in [BUILDING.md](BUILDING.md) and
 [SETUP.md](SETUP.md).
 
@@ -206,7 +205,12 @@ For a source switch, the controller preflights the prospective selection,
 stops USB and the source, persists the new selection, and requests startup if
 a source remains selected. This disconnects the Xbox drive. A failure after
 the stop can leave USB detached or a saved selection not yet active; service
-status and logs must be checked. Unmounting clears the Pi's saved selection.
+status and logs must be checked. A successful unmount request clears the Pi's
+saved selection; the server retains its saved choice if the separate unmount
+action is used. The current page exposes only Apply: in normal mode applying
+an empty selection unmounts and also saves an empty server selection. In
+automatic mode an empty choice list applies defaults, so the page does not
+provide an unmount action.
 
 Implementation: [main.go](rpi/control/main.go),
 [selection.go](rpi/control/selection.go), and the

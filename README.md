@@ -12,9 +12,11 @@ The current repository supports X360 Net Server only, not generic WebDAV sources
 Older published artifacts may still contain the WebDAV path.
 
 The Pi exposes a server-selected set of games as one read-only USB drive.
-The default selection must fit one FAT32 volume just under 2 TiB. The Pi runs a small
-authenticated agent; the server discovers it on the local network.
-See [server-controlled selection](SETUP.md#server-controlled-selection).
+Normal selection mode uses a single 512-byte-sector FAT32 volume just under
+2 TiB. The Pi runs an authenticated agent; the server discovers it on the
+local network or uses a configured address. A fresh Pi exports no drive until
+a selection is applied. See
+[server-controlled selection](SETUP.md#server-controlled-selection).
 
 The server control page offers searchable card and list views. In normal
 selection mode it groups games and lets you select one version of each.
@@ -42,10 +44,12 @@ An opt-in [standalone GOD / 4K hardware profile](SETUP.md#standalone-god--4k-har
 supports Xbox 360 and original Xbox ISO projections without changing normal
 512-byte selection exports; compatibility remains experimental and title-specific.
 The experimental [automatic GOD library](SETUP.md#automatic-god-library)
-extends this to the normal Pi control path: versions with distinct package paths
-are included automatically, the UI resolves actual path conflicts, and 4K FAT32 allows one disk up to
-16 TiB minus one sector before filesystem overhead. A modified Xbox verified
-synthetic file reads near 16 TiB, but game launches above 4 TiB remain unverified.
+extends this to the Pi control path: versions with distinct package paths are
+included automatically, the UI resolves actual path conflicts, and 4K FAT32
+allows one disk up to 16 TiB minus one sector before filesystem overhead. An
+empty choice list applies automatic defaults; it does not disconnect the drive.
+A modified Xbox verified synthetic file reads near 16 TiB, but game launches
+above 4 TiB remain unverified.
 Matching declared GOD payload/execution metadata keeps
 one canonical source, preferring an existing GOD over a generated projection.
 Initial ISO hashing is expensive; automatic mode preserves its hash cache across
@@ -72,6 +76,18 @@ requirements.
   sends control credentials without encryption. Do not expose them to the internet.
 
 Use only content you are entitled to use.
+
+## Getting started
+
+1. Download the [alpha release](https://github.com/gytis-hv/X360-NetDrive/releases/tag/v0.5.0-alpha.1)
+   or build from source. Verify the downloads and flash the Pi image as described
+   in [Prepare and use](SETUP.md#2-flash-the-pi-image).
+2. Configure Wi-Fi and the shared control token on the Pi and server. Start the
+   server in [normal selection mode](SETUP.md#server-controlled-selection) or
+   the experimental [automatic GOD mode](SETUP.md#automatic-god-library).
+3. Power the Pi from the Xbox's USB data port, open the server's `/control`
+   page, and apply the selection after confirming the Xbox is idle. Both the
+   server and network must remain available while the drive is in use.
 
 ## Repository
 

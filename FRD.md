@@ -19,7 +19,9 @@ Source code and built releases are to be available on GitHub.
 - **FR-03:** The Xbox chooses the drive name, such as `USB0:`. X360-NetDrive
   does not guarantee that name.
 - **FR-04:** The bridge does not bypass Xbox content restrictions or sign or
-  license game content.
+  license game content. Baseline file access on unmodified Xbox 360 consoles
+  is a target and must not require Xbox-side patches; visibility and game
+  launch compatibility are not guaranteed.
 
 ## 3. Content sources
 
@@ -78,8 +80,9 @@ The server presents the tree through the virtual FAT disk.
 
 - **FR-37:** Detect original Xbox XDVDFS ISOs in the same configured library
   and expose their files under `Games/Original/`, using the title and title ID
-  from `default.xbe` where available. Original Xbox launch compatibility is
-  not guaranteed, and GOD projection is not supported for these images.
+  from `default.xbe` where available. Experimental GOD projection also supports
+  these images using content type `00005000`; original Xbox GOD gameplay
+  and launch compatibility remain unverified.
 - **FR-38:** Optionally scan a separate directory for existing SVOD GOD
   packages and expose their unchanged headers and data files under the native
   `Content/0000000000000000/<TitleID>/<ContentType>/` layout. Report invalid,
@@ -104,10 +107,20 @@ The server presents the tree through the virtual FAT disk.
 - **FR-17:** The page displays source and USB service status and errors.
   Service status alone is not proof that the Xbox sees the drive.
 
+FR-13 and FR-14 remain targets rather than dedicated UI actions. In normal
+selection mode, successfully applying an empty selection disconnects USB and
+clears both the Pi's saved selection and the server's saved game selection.
+Applying games again reconnects it. In automatic-library mode an empty choice
+list instead applies automatic defaults; the current page has no disconnect
+button. See [setup](SETUP.md#server-controlled-selection) for operating details.
+
 ## 5. Disk capacity and identity
 
-- **FR-18:** The single Pi USB volume advertises 2 TiB minus one sector, with
-  512-byte logical sectors.
+- **FR-18:** Normal selection uses 512-byte logical sectors and advertises
+  2 TiB minus one sector. Experimental automatic GOD selection defaults to
+  4096-byte sectors and advertises either 4 TiB minus one sector or, for a
+  larger source, 16 TiB minus one sector. Filesystem overhead reduces usable
+  capacity; a 512-byte fallback is available.
 - **FR-19:** Smaller source disks are padded with zeroes. This does not enlarge
   their filesystem or usable free space. Oversized or non-sector-aligned
   sources are rejected rather than truncated. Each selected snapshot must fit
@@ -145,6 +158,10 @@ Server data authentication and HTTPS provisioning remain to be specified.
 - **FR-30:** Validate releases with automated tests and hardware checks. A
   successful build alone does not establish hardware compatibility.
 
+The [v0.5.0-alpha.1 prerelease](https://github.com/gytis-hv/X360-NetDrive/releases/tag/v0.5.0-alpha.1)
+provides a public Pi image, server builds, and checksums. Hardware results and
+remaining compatibility limits are described in [SETUP.md](SETUP.md).
+
 ## 8. Constraints and open decisions
 
 - FAT32 limits individual files to less than 4 GiB. Virtual disk layout and
@@ -154,8 +171,8 @@ Server data authentication and HTTPS provisioning remain to be specified.
 - Device identity and capacity behavior need further investigation and
   hardware testing.
 - The project license is undecided.
-- The existing released image does not yet include all current uncommitted
-  control-page and fixed-capacity work.
+- Published images and server builds do not change when repository files
+  change; use artifacts and documentation from the same release.
 
 Current build and setup instructions are in [BUILDING.md](BUILDING.md) and
 [SETUP.md](SETUP.md); they describe the implementation as it exists, not

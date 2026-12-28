@@ -162,17 +162,25 @@ executables for Windows x64 and Linux x64. Each server executable is smoke-teste
 in isolation. If all jobs succeed, the workflow creates a GitHub release or
 uploads to the existing release for the tag, replacing same-named assets. Tags
 containing a hyphen, such as `v0.5.0-alpha.1`, are published as prereleases
-when the workflow creates the release. The downloads are:
+when the workflow creates the release. An existing release keeps its draft and
+prerelease settings; uploading assets does not publish an existing draft.
+The downloads are:
 
 - `x360-netdrive-rpi-zero2w.img.xz` — compressed raw SD-card image.
 - `x360-netdrive-server-win-x64.zip` and `x360-netdrive-server-linux-x64.zip`
   — executable plus server third-party notices.
 - `SHA256SUMS.txt` — SHA-256 checksums of those three downloads.
 
-Verify the checksums after download. For the image, decompress the `.xz` to
-obtain the `.img` before flashing, or use an imager that supports `.xz`.
+Verify the checksums after download as described in
+[Prepare and use](SETUP.md#2-flash-the-pi-image). For the image, decompress the
+`.xz` to obtain the `.img` before flashing, or use an imager that supports `.xz`.
 Use an unmodified trusted image and check
 [setup instructions](SETUP.md#2-flash-the-pi-image).
 The workflow does not publish private debug images. A successful workflow is
 not a substitute for testing the image on hardware or reviewing third-party
 license obligations, including Raspberry Pi OS package obligations.
+
+Release assets and documentation linked to a release tag are snapshots of that
+tag. Later changes on the default branch do not update the published image,
+server binaries, or tagged documentation. Publish a new version to distribute
+later changes.
