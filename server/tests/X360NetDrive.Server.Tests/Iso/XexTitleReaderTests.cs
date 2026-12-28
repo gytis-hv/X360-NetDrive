@@ -8,6 +8,39 @@ namespace X360NetDrive.Server.Tests;
 public sealed class XexTitleReaderTests
 {
     [Fact]
+    public async Task ReadAsync_ExtractsEmbeddedPngAlongsideTitle()
+    {
+        var strings = XexTitleFixtures.CreateXstr((0x8000, Encoding.UTF8.GetBytes("Game")));
+        byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3];
+        var xdbf = XexTitleFixtures.CreateXdbfTables((1, strings), (0x8000, png));
+        BinaryPrimitives.WriteUInt16BigEndian(xdbf.AsSpan(24 + 18), 2);
+        var executable = XexTitleFixtures.CreateExecutable(XexTitleFixtures.DefaultTitleId, xdbf);
+
+        var metadata = await XexTitleReader.ReadAsync(
+            new MemoryVirtualFile("game.xex", executable, DateTimeOffset.UnixEpoch), XexTitleFixtures.DefaultTitleId);
+
+        Assert.Equal("Game", metadata.Title);
+        Assert.Equal(png, metadata.Icon);
+        Assert.Null(metadata.Warning);
+    }
+
+    [Fact]
+    public async Task ReadAsync_InvalidIconExtentDoesNotDiscardValidTitle()
+    {
+        var strings = XexTitleFixtures.CreateXstr((0x8000, Encoding.UTF8.GetBytes("Game")));
+        var xdbf = XexTitleFixtures.CreateXdbfTables((1, strings), (0x8000, new byte[8]));
+        BinaryPrimitives.WriteUInt16BigEndian(xdbf.AsSpan(24 + 18), 2);
+        BinaryPrimitives.WriteUInt32BigEndian(xdbf.AsSpan(24 + 18 + 10), uint.MaxValue);
+        var executable = XexTitleFixtures.CreateExecutable(XexTitleFixtures.DefaultTitleId, xdbf);
+
+        var metadata = await XexTitleReader.ReadAsync(
+            new MemoryVirtualFile("game.xex", executable, DateTimeOffset.UnixEpoch), XexTitleFixtures.DefaultTitleId);
+
+        Assert.Equal("Game", metadata.Title);
+        Assert.Null(metadata.Icon);
+    }
+
+    [Fact]
     public async Task ReadAsync_PrefersEnglishXstrTitleOverFilenameAndOtherLanguages()
     {
         var xdbf = XexTitleFixtures.CreateXdbf(

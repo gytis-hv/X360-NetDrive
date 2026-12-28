@@ -11,8 +11,9 @@ public sealed class Fat32Disk : VirtualFile
 {
     public const int SectorSize = 512;
     public const long MaximumDiskBytes = 2L * 1024 * 1024 * 1024 * 1024 - SectorSize;
-    private const int SectorsPerCluster = 64;
-    private const int ClusterSize = SectorSize * SectorsPerCluster;
+    private readonly byte sectorsPerCluster;
+    private readonly int clusterSize;
+    private readonly long maximumDiskBytes;
     private const uint PartitionStart = 2048;
     private const uint ReservedSectors = 32;
     private const uint MinimumClusters = 65536;
@@ -29,10 +30,23 @@ public sealed class Fat32Disk : VirtualFile
     private readonly long dataStart;
     private readonly uint clusterCount;
     public override long Length { get; }
+    public int SectorBytes { get; }
 
-    public Fat32Disk(VirtualDirectory root, string label = "X360NET", uint volumeId = 0x58333630)
+    public static long GetMaximumDiskBytes(int sectorBytes) => sectorBytes switch
+    {
+        SectorSize => MaximumDiskBytes,
+        4096 => 16L * 1024 * 1024 * 1024 * 1024 - 4096,
+        _ => throw new ArgumentOutOfRangeException(nameof(sectorBytes), "Supported logical sector sizes are 512 and 4096 bytes.")
+    };
+
+    public Fat32Disk(VirtualDirectory root, string label = "X360NET", uint volumeId = 0x58333630,
+        int sectorBytes = SectorSize)
         : base("disk.img", (root ?? throw new ArgumentNullException(nameof(root))).LastModified)
     {
+        maximumDiskBytes = GetMaximumDiskBytes(sectorBytes);
+        SectorBytes = sectorBytes;
+        sectorsPerCluster = sectorBytes == SectorSize ? (byte)64 : (byte)16;
+        clusterSize = sectorBytes * sectorsPerCluster;
         var volumeLabel = MakeVolumeLabel(label);
         var directories = new List<DirectoryLayout>();
         var seenDirectories = new HashSet<VirtualDirectory>(ReferenceEqualityComparer.Instance);
@@ -92,18 +106,18 @@ public sealed class Fat32Disk : VirtualFile
         if (totalClusters > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
         clusterCount = (uint)totalClusters;
-        var entriesPerSector = SectorSize / sizeof(uint);
+        var entriesPerSector = SectorBytes / sizeof(uint);
         var fatSectors = (totalClusters + 2 + (ulong)entriesPerSector - 1) / (ulong)entriesPerSector;
-        var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * SectorsPerCluster);
-        if ((PartitionStart + partitionSectors) * SectorSize > (ulong)MaximumDiskBytes)
-            throw new Fat32CapacityException("The virtual library exceeds the Pi's 512-byte-sector USB disk capacity.");
+        var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * sectorsPerCluster);
+        if ((PartitionStart + partitionSectors) * (ulong)SectorBytes > (ulong)maximumDiskBytes)
+            throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
         if (partitionSectors > uint.MaxValue || PartitionStart + partitionSectors > (ulong)uint.MaxValue + 1)
             throw new Fat32CapacityException("MBR sector address limit exceeded.");
 
-        fatStart = (long)(PartitionStart + ReservedSectors) * SectorSize;
-        fatLength = (long)fatSectors * SectorSize;
+        fatStart = (long)(PartitionStart + ReservedSectors) * SectorBytes;
+        fatLength = (long)fatSectors * SectorBytes;
         dataStart = fatStart + 2 * fatLength;
-        Length = checked((long)(PartitionStart + partitionSectors) * SectorSize);
+        Length = checked((long)(PartitionStart + partitionSectors) * SectorBytes);
         allocations = allocated.ToArray();
 
         var dataExtents = new List<Extent>();
@@ -134,11 +148,11 @@ public sealed class Fat32Disk : VirtualFile
         buffer.Span.Clear();
 
         CopyMetadata(offset, buffer, 0, mbr);
-        var partitionOffset = (long)PartitionStart * SectorSize;
+        var partitionOffset = (long)PartitionStart * SectorBytes;
         CopyMetadata(offset, buffer, partitionOffset, boot);
-        CopyMetadata(offset, buffer, partitionOffset + SectorSize, fsInfo);
-        CopyMetadata(offset, buffer, partitionOffset + 6 * SectorSize, boot);
-        CopyMetadata(offset, buffer, partitionOffset + 7 * SectorSize, fsInfo);
+        CopyMetadata(offset, buffer, partitionOffset + SectorBytes, fsInfo);
+        CopyMetadata(offset, buffer, partitionOffset + 6 * SectorBytes, boot);
+        CopyMetadata(offset, buffer, partitionOffset + 7 * SectorBytes, fsInfo);
         RenderFat(offset, buffer, fatStart);
         RenderFat(offset, buffer, fatStart + fatLength);
 
@@ -169,15 +183,15 @@ public sealed class Fat32Disk : VirtualFile
         return count;
     }
 
-    private long ClusterOffset(uint cluster) => dataStart + ((long)cluster - 2) * ClusterSize;
+    private long ClusterOffset(uint cluster) => dataStart + ((long)cluster - 2) * clusterSize;
 
-    private static uint Allocate(long bytes, ref ulong nextCluster, List<Allocation> allocations)
+    private uint Allocate(long bytes, ref ulong nextCluster, List<Allocation> allocations)
     {
-        var count = ((ulong)bytes + ClusterSize - 1) / ClusterSize;
+        var count = ((ulong)bytes + (ulong)clusterSize - 1) / (ulong)clusterSize;
         if (count == 0 || nextCluster + count - 2 > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
-        if (nextCluster + count - 2 > (ulong)(MaximumDiskBytes / ClusterSize))
-            throw new Fat32CapacityException("The virtual library exceeds the Pi's 512-byte-sector USB disk capacity.");
+        if (nextCluster + count - 2 > (ulong)(maximumDiskBytes / clusterSize))
+            throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
         var start = (uint)nextCluster;
         allocations.Add(new Allocation(start, (uint)count));
         nextCluster += count;
@@ -239,9 +253,9 @@ public sealed class Fat32Disk : VirtualFile
         }
     }
 
-    private static byte[] MakeMbr(uint partitionSectors)
+    private byte[] MakeMbr(uint partitionSectors)
     {
-        var result = new byte[SectorSize];
+        var result = new byte[SectorBytes];
         var entry = result.AsSpan(446, 16);
         entry[1] = 32; entry[2] = 33; // LBA 2048, geometry 255 heads / 63 sectors
         entry[4] = 0x0C;
@@ -263,13 +277,13 @@ public sealed class Fat32Disk : VirtualFile
         return result;
     }
 
-    private static byte[] MakeBoot(uint sectors, uint fatSectors, uint rootCluster, byte[] label, uint volumeId)
+    private byte[] MakeBoot(uint sectors, uint fatSectors, uint rootCluster, byte[] label, uint volumeId)
     {
-        var result = new byte[SectorSize];
+        var result = new byte[SectorBytes];
         result[0] = 0xEB; result[1] = 0x58; result[2] = 0x90;
         Encoding.ASCII.GetBytes("MSWIN4.1").CopyTo(result, 3);
-        Write16(result, 11, SectorSize);
-        result[13] = SectorsPerCluster;
+        Write16(result, 11, (ushort)SectorBytes);
+        result[13] = sectorsPerCluster;
         Write16(result, 14, (ushort)ReservedSectors);
         result[16] = 2;
         result[21] = 0xF8;
@@ -287,9 +301,9 @@ public sealed class Fat32Disk : VirtualFile
         return result;
     }
 
-    private static byte[] MakeFsInfo(uint freeClusters, uint nextFree)
+    private byte[] MakeFsInfo(uint freeClusters, uint nextFree)
     {
-        var result = new byte[SectorSize];
+        var result = new byte[SectorBytes];
         Write32(result, 0, 0x41615252);
         Write32(result, 484, 0x61417272);
         Write32(result, 488, freeClusters);

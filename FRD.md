@@ -14,8 +14,8 @@ Source code and built releases are to be available on GitHub.
 
 - **FR-01:** The bridge targets a Raspberry Pi Zero 2 W connected to an
   Xbox 360 by USB and to the network by Wi-Fi.
-- **FR-02:** The bridge presents read-only USB volumes from one selected server. Only one saved source
-  is mounted at a time.
+- **FR-02:** The bridge presents one read-only USB volume from the selected
+  server and game selection.
 - **FR-03:** The Xbox chooses the drive name, such as `USB0:`. X360-NetDrive
   does not guarantee that name.
 - **FR-04:** The bridge does not bypass Xbox content restrictions or sign or
@@ -25,10 +25,10 @@ Source code and built releases are to be available on GitHub.
 
 - **FR-05:** The Pi connects only to X360 Net Server using the project's
   server-to-Pi protocol. Generic WebDAV sources are out of scope.
-- **FR-06:** The user provides an X360 Net Server base URL; the Pi discovers
-  the server's current disk snapshot without requiring a snapshot URL.
-- **FR-07:** A saved server profile identifies an X360 Net Server source.
-  The selected server's virtual disks are presented as USB drives.
+- **FR-06:** The server discovers the Pi or uses a configured Pi address and
+  supplies its own reachable base URL with a game selection.
+- **FR-07:** The Pi requests a snapshot for that selection and presents it as
+  a single USB drive.
 - **FR-08:** X360 Net Server scans a directory of ISO files, constructs the
   virtual FAT disk layout, and serves disk data on demand without creating
   a full extracted copy or disk image.
@@ -90,49 +90,40 @@ The server presents the tree through the virtual FAT disk.
   package bytes and report invalid or duplicate content. The fixed USB capacity
   and console licensing and compatibility limitations still apply.
 
-## 4. Server profiles and USB control
+## 4. Server selection and USB control
 
-- **FR-11:** Users can save multiple named server profiles, including servers
-  that are currently offline.
-- **FR-12:** Users can mount one saved profile, replacing the currently mounted
-  source.
-- **FR-13:** Users can unmount a source without deleting its profile and can
-  delete an unmounted profile.
-- **FR-14:** Users can temporarily detach and reattach USB without deleting
-  the selected profile.
+- **FR-11:** The server indexes the library and offers selectable games.
+- **FR-12:** Users can mount a selection, replacing the currently mounted
+  source. Matching content is included by title ID when available.
+- **FR-13:** Users can unmount a source while retaining the server's selection.
+- **FR-14:** Users can reconnect the saved selection from the server page.
 - **FR-15:** Before a switch or detach, the page requires confirmation that
   the Xbox has stopped using the drive.
-- **FR-16:** Profiles and the selected source persist across Pi reboots. The
-  selected source is configured to reconnect at startup.
-- **FR-17:** The page displays the selected profile, source and USB service
-  status, errors, and recent bridge logs. A selected profile alone is not
-  proof that the Xbox sees the drive.
+- **FR-16:** The selected source and game IDs persist across Pi reboots and
+  are used to recreate the selected snapshot at startup.
+- **FR-17:** The page displays source and USB service status and errors.
+  Service status alone is not proof that the Xbox sees the drive.
 
 ## 5. Disk capacity and identity
 
-- **FR-18:** The first Pi USB volume advertises 2 TiB minus one sector; each
-  subsequent volume advertises 64 MiB less, with 512-byte logical sectors.
+- **FR-18:** The single Pi USB volume advertises 2 TiB minus one sector, with
+  512-byte logical sectors.
 - **FR-19:** Smaller source disks are padded with zeroes. This does not enlarge
   their filesystem or usable free space. Oversized or non-sector-aligned
-  sources are rejected rather than truncated. The server splits whole library
-  items in relative-path alphabetical order across at most seven volumes using
-  their respective limits and fails explicitly if an item or the library cannot fit.
-- **FR-20:** Each saved server profile should have a stable device identity,
-  so Aurora can retain separate scan paths for different servers.
-- **FR-21:** A profile's Aurora device ID should remain stable across Pi
-  reboots and reconnections.
-- **FR-22:** Switching away from a server and back should restore that
-  server's previous Aurora device ID.
+  sources are rejected rather than truncated. Each selected snapshot must fit
+  the single volume.
+- **FR-20:** USB identity should allow Aurora to retain its scan path.
+- **FR-21:** The Aurora device ID should remain stable across Pi reboots and
+  reconnections.
+- **FR-22:** Identity behavior across selection switches should be validated.
 
-FR-20 through FR-22 are agreed targets, not verified behavior. A 64 MiB size
-difference produced distinct IDs for two tested volumes, but other factors and
-identity behavior for additional volumes remain under investigation.
-Existing scan paths may need updating when the advertised capacity changes.
+FR-20 through FR-22 are targets, not verified behavior. Existing scan paths may
+need updating after switching selections.
 
 ## 6. Setup and security
 
-- **FR-23:** Users configure Wi-Fi and a unique control-page token on the SD
-  card before use.
+- **FR-23:** Users configure Wi-Fi and a unique shared control token on the SD
+  card and server before use.
 - **FR-24:** The control page requires sign-in. The public image does not
   include a shared default token.
 - **FR-25:** The current design is for a trusted network. Plain HTTP does not
@@ -140,21 +131,10 @@ Existing scan paths may need updating when the advertised capacity changes.
 - **FR-26:** The previous requirement for authenticated WebDAV sources is
   superseded. Authentication and transport protection for X360 Net Server
   remain to be decided.
-- **FR-27:** Users can enable and manage SSH through the control page without
-  requiring existing SSH access:
-  - The Pi generates a unique SSH host key on first boot and retains it across
-    reboots.
-  - Users can upload a user-generated public login key, or generate a login key
-    through the page and download its private key.
-  - Downloading a generated private key requires HTTPS.
-  - Users can replace login keys and view successful and failed SSH login
-    attempts.
-  - Host-key regeneration is a separate action and warns that SSH clients will
-    see a changed host identity.
+- **FR-27:** Public images do not expose an interactive Pi login or Pi web UI.
+  A separate private debug image may enable SSH.
 
-SSH management is a release target, not a current public-image feature.
-Server authentication, HTTPS provisioning, key-recovery behavior, and SSH
-log retention remain to be specified.
+Server data authentication and HTTPS provisioning remain to be specified.
 
 ## 7. Release and documentation
 

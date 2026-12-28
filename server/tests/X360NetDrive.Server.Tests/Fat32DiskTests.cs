@@ -221,6 +221,83 @@ public sealed class Fat32DiskTests
     }
 
     [Fact]
+    public async Task Fat32Disk_UsesFourKilobyteGeometryAndReadsPayloadNearSixteenTiB()
+    {
+        const int sectorBytes = 4096;
+        const int clusterBytes = 64 * 1024;
+        const int partitionStart = 2048;
+        var root = new VirtualDirectory("", Modified);
+        for (var index = 0; index < 4095; index++)
+            root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
+        root.Add(new LengthOnlyVirtualFile("NEAR.BIN", 1L * 1024 * 1024 * 1024));
+        var expected = Encoding.ASCII.GetBytes("4K data near 16 TiB");
+        root.Add(new MemoryVirtualFile("ZZZ.TXT", expected, Modified));
+
+        var disk = new Fat32Disk(root, sectorBytes: sectorBytes);
+        var mbr = await ReadAsync(disk, 0, sectorBytes);
+        var partitionEntry = 446;
+        var partitionSectors = ReadUInt32(mbr, partitionEntry + 12);
+        var bootOffset = (long)partitionStart * sectorBytes;
+        var boot = await ReadAsync(disk, bootOffset, sectorBytes);
+        var fatSectors = ReadUInt32(boot, 36);
+        var rootCluster = ReadUInt32(boot, 44);
+        var fatStart = (long)(partitionStart + 32) * sectorBytes;
+        var dataStart = fatStart + 2L * fatSectors * sectorBytes;
+        var rootOffset = dataStart + ((long)rootCluster - 2) * clusterBytes;
+        var rootLength = ((1 + 4097 + 1) * 32 + clusterBytes - 1) / clusterBytes * clusterBytes;
+        var entries = ParseDirectory(await ReadAsync(disk, rootOffset, rootLength));
+        var file = Assert.Single(entries, entry => entry.Name == "ZZZ.TXT");
+        var payloadOffset = dataStart + ((long)file.Cluster - 2) * clusterBytes;
+        var fileFat = await ReadAsync(disk, fatStart + file.Cluster * 4L, 4);
+        var maximumDiskBytes = Fat32Disk.GetMaximumDiskBytes(sectorBytes);
+
+        Assert.Equal(sectorBytes, disk.SectorBytes);
+        Assert.Equal(16L * 1024 * 1024 * 1024 * 1024 - sectorBytes, maximumDiskBytes);
+        Assert.Equal((uint)partitionStart, ReadUInt32(mbr, partitionEntry + 8));
+        Assert.Equal((byte)0x0C, mbr[partitionEntry + 4]);
+        Assert.Equal(new byte[] { 0x55, 0xAA }, mbr[510..512]);
+        Assert.Equal((ushort)sectorBytes, ReadUInt16(boot, 11));
+        Assert.Equal((byte)16, boot[13]);
+        Assert.Equal(new byte[] { 0x55, 0xAA }, boot[510..512]);
+        Assert.Equal(partitionSectors, ReadUInt32(boot, 32));
+        Assert.True(partitionSectors > int.MaxValue);
+        Assert.Equal(disk.Length, ((long)partitionStart + partitionSectors) * sectorBytes);
+        Assert.True(disk.Length > 4L * 1024 * 1024 * 1024 * 1024);
+        Assert.InRange(disk.Length, maximumDiskBytes - 3L * 1024 * 1024 * 1024, maximumDiskBytes);
+        Assert.InRange(payloadOffset, 14L * 1024 * 1024 * 1024 * 1024, maximumDiskBytes);
+        Assert.Equal(expected, await ReadAsync(disk, payloadOffset, expected.Length));
+        Assert.Equal(0x0FFFFFFFu, ReadUInt32(fileFat, 0) & 0x0FFFFFFF);
+    }
+
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(2048)]
+    public void Fat32Disk_RejectsUnsupportedSectorGeometry(int sectorBytes)
+    {
+        var root = new VirtualDirectory("", Modified);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new Fat32Disk(root, sectorBytes: sectorBytes));
+    }
+
+    [Fact]
+    public void Fat32Disk_RejectsFourKilobyteVolumeWhenFatOverheadExceedsAddressCeiling()
+    {
+        const int clusterBytes = 64 * 1024;
+        var root = new VirtualDirectory("", Modified);
+        for (var index = 0; index < 4095; index++)
+            root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
+        // The data fits the FAT32 cluster limit; the required FAT, reserved sectors,
+        // partition start, and free-cluster reserve push the resulting disk past 16 TiB.
+        root.Add(new LengthOnlyVirtualFile("G4095.BIN", 63_467L * clusterBytes));
+
+        var error = Assert.Throws<Fat32CapacityException>(() =>
+            new Fat32Disk(root, sectorBytes: 4096));
+
+        Assert.Contains("capacity", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Fat32Disk_RejectsLibraryBeyondTwoTiBCapacity()
     {
         var root = new VirtualDirectory("", Modified);

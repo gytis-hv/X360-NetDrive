@@ -11,11 +11,9 @@ instructions are in [BUILDING.md](BUILDING.md) and
 
 ```text
                          control plane
-  Browser -- HTTP --> Pi Go controller --> systemd services
-                           |                    |
-                           |              source and USB control
-                           v                    v
-                  saved profiles           Pi bridge
+  Browser --> server control UI --> Pi agent --> systemd services
+                  |                                |
+          saved game selection                  Pi bridge
                                                 |
                          data plane             |
   X360 Net Server -- HTTP disk ranges -----------> NBD block device
@@ -27,10 +25,8 @@ instructions are in [BUILDING.md](BUILDING.md) and
 The server generates the FAT disk and serves it using the HTTP manifest
 and range-read protocol. Generic WebDAV sources are not supported.
 
-The Pi presents one or more read-only, removable USB mass-storage interfaces,
-each with one LUN. Only one server is active at a time; the tested Xbox did not
-enumerate additional LUNs but did enumerate two distinct interfaces. The Xbox
-assigns visible drive names and may change them on reconnect.
+The Pi presents one read-only, removable USB mass-storage interface with one
+LUN. The Xbox assigns its visible drive name and may change it on reconnect.
 USB visibility does not prove that a launcher can run every title.
 
 ## Host server
@@ -44,8 +40,9 @@ reports excluded files and warnings and uses a library snapshot identifier.
 Changes to the library currently require a server restart and Pi reconnect.
 The same ISO scan recognizes original Xbox XDVDFS images via `default.xbe` and
 projects them under `Games/Original/`, using the XBE certificate title and ID.
-Xbox 360 ISOs continue to use `Games/ISOs/` by default. Generating GOD from
-original Xbox ISOs is unsupported; detecting an image does not establish launchability.
+Xbox 360 ISOs continue to use `Games/ISOs/` by default. Experimental GOD generation
+supports both Xbox 360 (`00007000`) and original Xbox (`00005000`) images;
+detecting or generating a package does not establish launchability.
 
 An optional `--god-root` is scanned for existing GOD header and `.data`
 pairs. The server validates SVOD metadata, consecutive parts, declared count
@@ -53,16 +50,46 @@ and total size, and merges their unchanged file-backed nodes into
 `Content/0000000000000000/<TitleID>/<ContentType>/`. It reports malformed
 or duplicate packages; it does not verify digital signatures, hashes or licenses.
 Header and part identities participate in the snapshot. ISO-derived GOD
-generation via `--god true` is separate and takes precedence on path collision.
+generation via `--god true` is separate and takes precedence on path collision
+outside automatic-library mode.
 The same scan imports standalone STFS content, including arcade games, add-ons
 and title updates, into their native content type directories. `--library-root`
 uses one source directory for both ISO and content scans. Package presence does
 not prove licensing or launch compatibility. Valid ISO and content items are
 ordered by relative source path and split into up to seven volumes. Each
-successive volume has a 64 MiB lower capacity limit. The server
-fails if a single item cannot fit its assigned volume or the volume limit is exceeded. Packages
+successive volume has a 64 MiB lower capacity limit. This multi-volume
+export is a server capability; the Pi agent uses selection mode instead. The
+server fails if a single item cannot fit its assigned volume or the volume limit is exceeded. Packages
 and ISO-derived views are kept whole. FAT32 still
 limits each file to 4,294,967,295 bytes.
+
+In optional `--selection-only true` mode, the server indexes the full library
+but initially exports an empty disk. A catalog lists selectable ISO, GOD,
+arcade and demo items; a requested selection creates a separate immutable
+one-volume snapshot, including other imported content with matching nonzero
+title IDs. Existing snapshots remain readable until server shutdown, subject
+to a limit of 128 distinct selections per run. Selection mode avoids the
+seven-volume limit for the full catalog, but each selected snapshot must fit
+one FAT32 disk.
+
+Opt-in `--auto-library true` uses GOD-only projections and automatically includes
+versions with distinct package paths, including incomplete and unconfirmed sets
+with warnings. The UI chooses among path-conflicting versions;
+an empty explicit selection means automatic defaults, not unmount. Independent
+per-source trees preserve colliding native paths until selection. Declared GOD
+execution metadata, the SVOD descriptor, part count and size determine duplicate
+identity; canonicalization prefers existing GOD packages. It does not hash-verify
+imported payloads or equate matching title IDs. Confirmed ISO disc-set metadata
+is retained when a native GOD is canonical; complete unique native disc-number,
+version/count and media-ID sets can also be grouped. Unconfirmed variants remain
+separate. Xbox dashboards may merge versions sharing a title ID.
+
+Automatic mode retains source-fingerprinted hash indexes with SHA-256 integrity
+footers, publishing each through a unique staging file and final rename. Cache
+reuse verifies the index, not the source payload; source files must remain
+immutable while exported. Initial indexing reads all ISO game partitions and
+needs roughly 0.49% additional storage. Other modes retain ephemeral caches.
+Invalid caches are reported as source exclusions and must be rebuilt explicitly.
 
 The server exposes:
 
@@ -70,13 +97,24 @@ The server exposes:
 | --- | --- |
 | `/health` | Readiness and indexing counts. |
 | `/` | JSON manifest with the snapshot disk path, games, exclusions, and warnings. |
-| `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk with 512-byte logical sectors. |
+| `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk; geometry is declared in the manifest. |
 | `/exports/<snapshot>/disk-<n>` | A numbered disk in a multi-volume library; listed in the manifest's `disks` array. |
+| `/catalog` | Selectable games in selection-only mode. |
+| `/selections` | Creates or reuses a read-only selected snapshot in selection-only mode. |
 
 The disk is generated on demand from the same virtual tree: the server
 constructs partition and FAT metadata and maps data extents to virtual files.
-The manifest declares `sectorBytes: 512`; the snapshot layout version
-distinguishes this geometry from the previous 4 KiB disk.
+The normal manifest declares `sectorBytes: 512`. Standalone `--god-only true`
+omits extracted game folders and optionally accepts `--sector-bytes 4096`
+for an experimental 16 TiB-minus-one-sector ceiling with 64 KiB clusters.
+Filesystem overhead reduces usable capacity. Synthetic files were read on a
+modified Xbox at up to 15.998 TiB; game launches above 4 TiB remain unverified.
+Capacity planning,
+disk metadata and manifest geometry agree; the geometry participates in the
+snapshot identity. Automatic-library mode defaults to this 4K GOD-only geometry
+and uses the regular selection/control path; legacy selections remain 512-byte.
+See [automatic-library setup](SETUP.md#automatic-god-library) and
+[the standalone experiment](SETUP.md#standalone-god--4k-hardware-experiment).
 Its FAT volume ID is derived from the snapshot; this ID is not proven to be
 the Aurora device ID. Experimental GOD/SVOD projection and its cache are
 optional and do not establish launcher compatibility.
@@ -91,57 +129,62 @@ and [Fat32Disk.cs](server/src/X360NetDrive.Server/Fat/Fat32Disk.cs).
 
 ### Source selection and discovery
 
-The controller checks the selected server manifest for a valid same-origin
-read-only snapshot disk URL. Card-only settings use the same discovery. A
-512-byte snapshot URL is resolved to the server root before discovery. The Pi
-validates the endpoint and sector size together and rejects 4 KiB-sector
-servers. WebDAV
-profiles remain saved but cannot connect; select an X360 Net Server instead.
+The agent requests the selected snapshot from the server and checks its
+same-origin URL, read-only flag, logical sector size and aligned size before connecting.
+It accepts 512-byte disks up to 2 TiB minus one sector, or 4096-byte disks up to
+16 TiB minus one sector only when the manifest declares a GOD-only export.
+It supports one selection-mode disk, not card-configured or multi-volume
+sources.
 
 ### X360 Net Server disk path
 
-The controller discovers snapshot URLs from the X360 Net Server manifest.
-`nbdkit`'s curl plugin reads each disk using HTTP byte ranges. The server,
+The agent obtains the snapshot URL from the X360 Net Server selection API.
+`nbdkit`'s curl plugin reads the disk using HTTP byte ranges. The server,
 rather than the Pi, constructs its FAT32 layout.
 
 ### Common NBD and USB stages
 
 For the server disk, the bridge first starts a raw NBD export. The
 `x360-nbd-size.py` helper negotiates with that export and rejects an empty,
-non-512-byte-aligned, or oversized source. A
+source not aligned to the selected logical sector size, or an oversized source. A
 second `nbdkit` instance uses the NBD plugin and truncate filter to present
-2,199,023,255,040 bytes (2 TiB minus one sector) for the first volume and
-64 MiB less for each successive volume. Reads beyond the
-source return zeroes; the original partition and filesystem are not expanded.
+2,199,023,255,040 bytes (2 TiB minus one sector) for 512-byte mode, or
+4,398,046,507,008 bytes for 4K GOD-only sources that fit. Larger 4K sources
+use 17,592,186,040,320 bytes. Reads beyond the source return zeroes; the
+original partition and filesystem are not expanded.
 The source is not truncated to fit. A 4 KiB-sector test disk allowed Xbox
-file reads but an ISO game failed to launch from it, including below 2 TiB.
+file reads but an extracted ISO game failed to launch from it, including below
+2 TiB. Generated Juiced 2 GOD gameplay was subsequently user-confirmed on a
+small 4K disk. A modified Xbox read a GOD data file above 2 TiB and synthetic
+files near 16 TiB, but original Xbox gameplay and game launches above 4 TiB
+remain unverified. The near-16 TiB probe scanned roughly 2 GiB of FAT metadata
+over Wi-Fi before it became available.
 
-`nbd-client` connects each padded export to its own NBD device. For one volume
-the bridge uses `g_mass_storage`; for multiple volumes it uses configfs to
-create a separate read-only mass-storage interface for each device. Its USB
+`nbd-client` connects the padded export to `/dev/nbd0` using the selected logical
+sector size, and the bridge uses
+`g_mass_storage` for one read-only mass-storage interface. Its USB
 serial comes from the Pi's device-tree serial; vendor,
 product, and manufacturer fields are currently fixed in the script. The USB
 descriptor serial, FAT volume ID, Xbox drive name, and Aurora device ID are
-distinct concepts and should not be assumed equivalent. A 64 MiB difference
-produced distinct Aurora IDs in a two-volume test; identity for three to seven
-volumes and across server switches remains unverified.
+distinct concepts and should not be assumed equivalent.
 
 Implementation: [x360-netdrive.sh](rpi/scripts/x360-netdrive.sh),
 [x360-nbd-size.py](rpi/scripts/x360-nbd-size.py).
 
 ## Control plane and lifecycle
 
-The lightweight Go controller serves HTML forms and CSS without a frontend
-runtime. Users add and remove profiles, select or unmount a source, reconnect
-it, and temporarily attach or detach USB. The page shows desired selection,
-systemd state, and recent logs; it cannot establish that the Xbox has
-successfully mounted the disk.
+The server hosts the game-selection page and stores its last accepted
+selection. The Pi control service is an agent without a web UI. The server
+discovers the agent by an IPv4 UDP broadcast and
+verifies an HMAC challenge using a preconfigured shared token; an explicit Pi
+URL is available when broadcast cannot cross the network. The server sends
+authenticated mount requests to the agent, which preflights them before
+reconnecting USB. The browser confirms the Xbox is idle. Neither the service
+status nor discovery proves that the Xbox has mounted or can launch a game.
 
-Persistent profiles and the selected server are stored in
-`/boot/firmware/x360-netdrive/servers.json`. The version-1 format retains eight
-legacy assignment fields, but only one server assignment is accepted. A sole
-older assignment selects that server's volumes; multiple assignments are reported
-as an error. When the file is absent, card settings select the server.
+The selected server origin and game IDs are stored in
+`/boot/firmware/x360-netdrive/selection.json`; no selection means no USB disk.
+Legacy profiles and card-configured server URLs are not migrated.
 The runtime `source.conf`, NBD socket, and device list are kept under
 `/run/x360-netdrive`; they are regenerated rather than being the persistent
 source of truth.
@@ -154,46 +197,47 @@ source means no USB media. Wi-Fi setup has its own retry policy; source
 discovery and startup failures are surfaced, and automatic recovery from every
 network or server failure is not guaranteed.
 
+Before interrupting USB, the agent asks the server to build and validate the
+selected snapshot. The source service recreates the same selection when it
+starts; an unavailable or changed catalog is reported instead of silently
+substituting another game.
+
 For a source switch, the controller preflights the prospective selection,
 stops USB and the source, persists the new selection, and requests startup if
 a source remains selected. This disconnects the Xbox drive. A failure after
 the stop can leave USB detached or a saved selection not yet active; service
-status and logs must be checked. Temporary USB detach leaves the selection and
-source in place, while unmounting clears the saved selection.
+status and logs must be checked. Unmounting clears the Pi's saved selection.
 
 Implementation: [main.go](rpi/control/main.go),
-[servers.go](rpi/control/servers.go), and the
+[selection.go](rpi/control/selection.go), and the
 [systemd units](rpi/systemd/).
 
 ## Security and persistence boundaries
 
-The control service reads its per-device admin token from bootfs and refuses
-to start if the token is missing or invalid. Browser sign-in uses server-side
-sessions, HttpOnly/SameSite cookies, and CSRF/origin checks; Basic
-authentication remains available to command-line clients. The control service
-runs with systemd filesystem and privilege restrictions but can invoke the
-relevant systemd actions.
+The Pi agent reads its per-device token from bootfs and refuses to start if it
+is missing or invalid. The server control page uses Basic authentication and a
+CSRF token with origin checks. The agent authenticates control requests using
+the same preconfigured token. The Pi service runs with
+systemd filesystem and privilege restrictions but can invoke systemd actions.
 
-Plain HTTP does not protect the token or session on the network. The current
-X360 Net Server has no authentication. Use a trusted network or the
-documented HTTPS proxy arrangement, and do not expose these services to the
-internet. The boot configuration contains Wi-Fi credentials and must be kept
-private.
+Plain HTTP does not protect the token on the network. Server disk, catalog,
+and selection endpoints remain unauthenticated. Use a trusted network or
+HTTPS, and do not expose these services to the internet. The boot configuration
+contains Wi-Fi credentials and must be kept private.
 
 Public image builds use a read-only root overlay and do not enable interactive
 login or SSH; a private debug image provides separate access. Bootfs holds
 persistent configuration outside the root overlay. The overlay reduces
 write exposure but does not guarantee protection from corruption.
 
-Implementation: [auth.go](rpi/control/auth.go),
+Implementation: [agent.go](rpi/control/agent.go),
 [build_image.sh](rpi/build_image.sh), and
 [prepare-public-image.sh](rpi/scripts/prepare-public-image.sh).
 
 ## Target design and open questions
 
-The server-generated FAT disk uses the existing HTTP manifest and range-read
-protocol. Existing WebDAV settings need replacement with a server base URL;
-they are not converted or deleted automatically.
+The server-generated FAT disk uses HTTP range reads. Existing WebDAV settings
+are not converted or deleted automatically.
 
 In one hardware trial with 157 games, the Pi-generated WebDAV disk reached
 FAT preparation and USB attachment after about seven and a half minutes.
@@ -203,15 +247,12 @@ verify that the full WebDAV-backed library could be read by the Xbox.
 
 Further design and validation are needed for:
 
-- Stable Aurora device identity per saved server profile across reboots and
-  source switches. Per-position capacity removes one observed variable, but identity
+- Stable Aurora device identity across reboots and selection switches; identity
   inputs and a reliable mechanism are not yet established.
 - The fixed-capacity and padding approach, FAT32 geometry, large libraries,
   resource usage, and behavior near capacity limits.
 - Server authentication and transport protection; requirements and mechanisms
   have not yet been decided.
-- Control-page SSH enablement, key upload or generation, HTTPS provisioning
-  for private-key downloads, key recovery, and login log retention.
 - Dynamic library updates, including consistency and safety while the Xbox
   is reading.
 

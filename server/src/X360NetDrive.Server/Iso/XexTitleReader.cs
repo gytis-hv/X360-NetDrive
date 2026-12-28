@@ -5,7 +5,7 @@ using X360NetDrive.Server.Storage;
 
 namespace X360NetDrive.Server.Iso;
 
-public sealed record XexTitleMetadata(string? Title, string? Warning);
+public sealed record XexTitleMetadata(string? Title, string? Warning, byte[]? Icon = null);
 
 public static class XexTitleReader
 {
@@ -14,7 +14,7 @@ public static class XexTitleReader
     {
         try
         {
-            return new XexTitleMetadata(await ReadTitleAsync(executable, titleId, cancellationToken), null);
+            return await ReadTitleAsync(executable, titleId, cancellationToken);
         }
         catch (Exception error) when (error is InvalidDataException or EndOfStreamException or DecoderFallbackException)
         {
@@ -22,7 +22,7 @@ public static class XexTitleReader
         }
     }
 
-    private static async Task<string> ReadTitleAsync(VirtualFile executable, uint titleId,
+    private static async Task<XexTitleMetadata> ReadTitleAsync(VirtualFile executable, uint titleId,
         CancellationToken cancellationToken)
     {
         var prefix = new byte[24];
@@ -81,7 +81,7 @@ public static class XexTitleReader
         throw new InvalidDataException($"XEX title resource {resourceName} is absent.");
     }
 
-    private static string ReadXdbfTitle(ReadOnlySpan<byte> data)
+    private static XexTitleMetadata ReadXdbfTitle(ReadOnlySpan<byte> data)
     {
         if (data.Length < 24 || !data[..4].SequenceEqual("XDBF"u8) || Read32(data, 4) != 0x10000)
             throw new InvalidDataException("Invalid XDBF display-title metadata.");
@@ -94,17 +94,27 @@ public static class XexTitleReader
         if (contentOffset > data.Length)
             throw new InvalidDataException("XDBF tables lie outside the title resource.");
         var tables = new List<(ulong Language, int Offset, int Length)>();
+        byte[]? icon = null;
         for (int index = 0; index < count; index++)
         {
             int at = 24 + index * 18;
-            if (BinaryPrimitives.ReadUInt16BigEndian(data[at..]) != 3)
+            ushort type = BinaryPrimitives.ReadUInt16BigEndian(data[at..]);
+            ulong entryId = BinaryPrimitives.ReadUInt64BigEndian(data[(at + 2)..]);
+            if (type != 3 && !(type == 2 && entryId == 0x8000))
                 continue;
-            ulong language = BinaryPrimitives.ReadUInt64BigEndian(data[(at + 2)..]);
             long offset = contentOffset + Read32(data, at + 10);
             uint length = Read32(data, at + 14);
             if (offset > data.Length - length)
-                throw new InvalidDataException("XDBF string table lies outside the title resource.");
-            tables.Add((language, (int)offset, (int)length));
+            {
+                if (type == 3)
+                    throw new InvalidDataException("XDBF string table lies outside the title resource.");
+                continue;
+            }
+            if (type == 3)
+                tables.Add((entryId, (int)offset, (int)length));
+            else if (length is >= 8 and <= 65536 &&
+                data.Slice((int)offset, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+                icon = data.Slice((int)offset, (int)length).ToArray();
         }
         foreach (var table in tables.OrderBy(table => table.Language == 1 ? 0 : 1).ThenBy(table => table.Language))
         {
@@ -126,12 +136,12 @@ public static class XexTitleReader
                 {
                     string title = new UTF8Encoding(false, true).GetString(strings.Slice(at, length)).TrimEnd('\0').Trim();
                     if (!string.IsNullOrWhiteSpace(title))
-                        return title;
+                        return new XexTitleMetadata(title, null, icon);
                 }
                 at += length;
             }
         }
-        throw new InvalidDataException("No display title was found in the XDBF string tables.");
+        return new XexTitleMetadata(null, "No display title was found in the XDBF string tables.", icon);
     }
 
     private static uint Read32(ReadOnlySpan<byte> bytes, int offset) =>

@@ -1,5 +1,5 @@
 [Unit]
-Description=X360-NetDrive web control
+Description=X360-NetDrive server-control agent
 After=network.target
 
 [Service]

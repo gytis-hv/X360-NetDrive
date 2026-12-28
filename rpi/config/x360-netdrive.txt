@@ -5,6 +5,3 @@
 WIFI_SSID="Your_WiFi_Name"
 WIFI_PASSWORD="Your_WiFi_Password"
 WIFI_COUNTRY="US"
-
-# Base URL of X360 Net Server
-SERVER_URL="http://192.168.1.50:8080"

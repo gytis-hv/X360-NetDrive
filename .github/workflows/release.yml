@@ -137,7 +137,11 @@ jobs:
           sha256sum --check SHA256SUMS.txt
           release_tags=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
           if ! grep -Fxq -- "$RELEASE_TAG" <<< "$release_tags"; then
-            gh release create "$RELEASE_TAG" --verify-tag --generate-notes
+            release_options=(--verify-tag --generate-notes)
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              release_options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${release_options[@]}"
           fi
           gh release upload "$RELEASE_TAG" --clobber \
             x360-netdrive-rpi-zero2w.img.xz x360-netdrive-server-win-x64.zip \

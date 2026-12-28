@@ -85,12 +85,12 @@ public sealed class LocalVirtualFile : VirtualFile, IDisposable
     public override long Length { get; }
     public string SourcePath { get; }
 
-    public LocalVirtualFile(string path)
+    public LocalVirtualFile(string path, bool sequentialScan = false)
         : base(Path.GetFileName(path), File.GetLastWriteTimeUtc(path))
     {
         SourcePath = Path.GetFullPath(path);
         handle = File.OpenHandle(SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            FileOptions.Asynchronous | FileOptions.RandomAccess);
+            FileOptions.Asynchronous | (sequentialScan ? FileOptions.SequentialScan : FileOptions.RandomAccess));
         Length = RandomAccess.GetLength(handle);
     }
 

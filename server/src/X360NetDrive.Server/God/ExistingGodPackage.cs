@@ -11,13 +11,16 @@ public sealed class ExistingGodPackage : IDisposable
     private readonly List<LocalVirtualFile> files;
     public VirtualDirectory ContentRoot { get; }
     public string PackageRelativePath { get; }
+    public string ContentIdentity { get; }
     public IReadOnlyList<LocalVirtualFile> Files => files;
 
-    private ExistingGodPackage(VirtualDirectory contentRoot, string path, List<LocalVirtualFile> files)
+    private ExistingGodPackage(VirtualDirectory contentRoot, string path, List<LocalVirtualFile> files,
+        string contentIdentity)
     {
         ContentRoot = contentRoot;
         PackageRelativePath = path;
         this.files = files;
+        ContentIdentity = contentIdentity;
     }
 
     public static async Task<ExistingGodPackage> OpenAsync(string dataDirectory, CancellationToken cancellationToken)
@@ -92,7 +95,7 @@ public sealed class ExistingGodPackage : IDisposable
             typeDir.Add(partsDir);
             foreach (var part in files.Skip(1))
                 partsDir.Add(part);
-            return new ExistingGodPackage(root, path, files);
+            return new ExistingGodPackage(root, path, files, GodPackage.ComputeContentIdentity(metadata));
         }
         catch
         {

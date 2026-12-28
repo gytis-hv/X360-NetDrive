@@ -20,6 +20,11 @@ public sealed class IsoImage
     public bool IsOriginalXbox { get; init; }
     public string? DisplayTitle { get; init; }
     public string? TitleWarning { get; init; }
+    public byte[]? Icon { get; init; }
+    public uint? OriginalRegion { get; init; }
+    public uint? OriginalRating { get; init; }
+    public uint[] DiscMediaIds { get; init; } = [];
+    public string? DiscSetWarning { get; init; }
 
     public static async Task<IsoImage> OpenAsync(VirtualFile source, CancellationToken cancellationToken = default,
         bool readTitle = true)
@@ -58,6 +63,33 @@ public sealed class IsoImage
             throw new InvalidDataException("Invalid XEX2 optional-header table.");
         var headers = new byte[checked((int)count * 8)];
         await executable.ReadExactlyAsync(24, headers, cancellationToken);
+        uint[] discMediaIds = [];
+        string? discSetWarning = null;
+        for (var index = 0; index < count; index++)
+        {
+            var at = checked((int)index * 8);
+            if (BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at)) != 0x000406ff)
+                continue;
+            var offset = BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at + 4));
+            if ((long)offset + 4 > executable.Length)
+            {
+                discSetWarning = "Disc-set metadata lies outside the executable.";
+                break;
+            }
+            var sizeBytes = new byte[4];
+            await executable.ReadExactlyAsync(offset, sizeBytes, cancellationToken);
+            uint size = BinaryPrimitives.ReadUInt32BigEndian(sizeBytes);
+            if (size < 4 || (size - 4) % 16 != 0 || size > 4 + 16 * 64 || size > executable.Length - offset)
+            {
+                discSetWarning = "Invalid disc-set metadata.";
+                break;
+            }
+            var entries = new byte[checked((int)size - 4)];
+            await executable.ReadExactlyAsync((long)offset + 4, entries, cancellationToken);
+            discMediaIds = Enumerable.Range(0, entries.Length / 16)
+                .Select(i => BinaryPrimitives.ReadUInt32BigEndian(entries.AsSpan(i * 16 + 12))).ToArray();
+            break;
+        }
         for (var index = 0; index < count; index++)
         {
             var at = checked((int)index * 8);
@@ -79,7 +111,8 @@ public sealed class IsoImage
                 TitleId = titleId,
                 Platform = info[16], ExecutableType = info[17],
                 DiscNumber = info[18], DiscCount = info[19],
-                DisplayTitle = title?.Title, TitleWarning = title?.Warning
+                DiscMediaIds = discMediaIds, DiscSetWarning = discSetWarning,
+                DisplayTitle = title?.Title, TitleWarning = title?.Warning, Icon = title?.Icon
             };
         }
         throw new InvalidDataException("The XEX does not contain execution metadata.");
@@ -106,6 +139,15 @@ public sealed class IsoImage
         uint declaredSize = BinaryPrimitives.ReadUInt32LittleEndian(certificate);
         if (declaredSize < certificateLength || declaredSize > executable.Length - offset)
             throw new InvalidDataException("XBE certificate is truncated.");
+        uint? region = null;
+        uint? rating = null;
+        if (declaredSize >= 0xb0)
+        {
+            var extra = new byte[8];
+            await executable.ReadExactlyAsync(offset + 0xa0, extra, cancellationToken);
+            region = BinaryPrimitives.ReadUInt32LittleEndian(extra);
+            rating = BinaryPrimitives.ReadUInt32LittleEndian(extra.AsSpan(4));
+        }
         string title = Encoding.Unicode.GetString(certificate, 12, 80).Split('\0')[0].Trim();
         return new IsoImage
         {
@@ -114,6 +156,7 @@ public sealed class IsoImage
             TitleId = BinaryPrimitives.ReadUInt32LittleEndian(certificate.AsSpan(8)),
             MediaId = 0, Version = 0, BaseVersion = 0, Platform = 0, ExecutableType = 0,
             DiscNumber = 0, DiscCount = 0,
+            OriginalRegion = region, OriginalRating = rating,
             DisplayTitle = title.Length == 0 ? null : title,
             TitleWarning = title.Length == 0 ? "XBE certificate has no title." : null
         };

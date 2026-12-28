@@ -52,7 +52,7 @@ emulation/binfmt support. WSL2 requires these features to be available in its
 environment; they are not guaranteed in every WSL configuration.
 
 The builder needs Go 1.24 or newer on the host to cross-compile the lightweight
-web controller (no Go runtime is needed on the Pi), plus these packages:
+control agent (no Go runtime is needed on the Pi), plus these packages:
 
 ```bash
 sudo apt update
@@ -160,7 +160,9 @@ Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml).
 After tests pass, it builds the public no-login Pi image and single-file server
 executables for Windows x64 and Linux x64. Each server executable is smoke-tested
 in isolation. If all jobs succeed, the workflow creates a GitHub release or
-uploads to the existing release for the tag, replacing same-named assets:
+uploads to the existing release for the tag, replacing same-named assets. Tags
+containing a hyphen, such as `v0.5.0-alpha.1`, are published as prereleases
+when the workflow creates the release. The downloads are:
 
 - `x360-netdrive-rpi-zero2w.img.xz` — compressed raw SD-card image.
 - `x360-netdrive-server-win-x64.zip` and `x360-netdrive-server-linux-x64.zip`
