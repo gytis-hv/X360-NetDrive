@@ -1,6 +1,8 @@
 # Prepare and use
 
-This guide covers X360 Net Server and its ISO and existing GOD libraries. You need a
+This guide covers the automatic GOD-only, 4K-only server in this repository revision.
+The published v0.5.0-alpha.1 predates these changes; use its tagged
+documentation when running that release. You need a
 Raspberry Pi Zero 2 W, a microSD card of at least 8 GB, a data-capable micro-USB
 cable, a 2.4 GHz Wi-Fi network, and a host that remains available while using
 the console. Use only content you are entitled to use.
@@ -15,12 +17,8 @@ trusted LAN and firewall; do not expose them to the internet.
 Configure the host firewall to allow the Pi to reach the server, and keep
 the server running. Generic WebDAV folders are not supported.
 
-Build or obtain the .NET 10 server; see [Building and testing](BUILDING.md).
-The following examples show library options and server-only inspection. They
-do not enable the Pi control page on their own. To use the Pi, start the server
-with [normal selection](#server-controlled-selection) or the experimental
-[automatic library](#automatic-god-library) options instead.
-The following starts the source project from the repository root on Windows:
+Build the .NET 10 server; see [Building and testing](BUILDING.md). The following
+starts a server for inspection without enabling its control page:
 
 ```powershell
 dotnet run --project .\server\src\X360NetDrive.Server -- `
@@ -35,22 +33,6 @@ root, with the .NET 10 ASP.NET Core runtime installed:
 dotnet .\server\src\X360NetDrive.Server\bin\Release\net10.0\publish\X360NetDrive.Server.dll `
   --iso-root "D:\Xbox360\ISOs" `
   --urls "http://192.168.1.50:8081"
-```
-
-For a GitHub release, extract the server archive for your host. It contains a
-self-contained executable and its required third-party notices; .NET does not
-need to be installed separately. Linux hosts still need compatible system
-libraries, including ICU and OpenSSL. For example, on Windows:
-
-```powershell
-.\X360NetDrive.Server.exe --iso-root "D:\Xbox360\ISOs" --urls "http://192.168.1.50:8081"
-```
-
-On Linux, from the extracted archive directory:
-
-```bash
-chmod +x ./X360NetDrive.Server
-./X360NetDrive.Server --iso-root "/path/to/ISOs" --urls "http://192.168.1.50:8081"
 ```
 
 Replace the ISO path and host LAN address. Keep the process running. The host
@@ -72,41 +54,30 @@ add-ons, and title updates).
 
 Open `http://192.168.1.50:8081/health` and the root URL
 `http://192.168.1.50:8081/`. The root response contains `games`, `godPackages`, `contentPackages`, `excluded`,
-`warnings`, `sectorBytes` (512 for these examples), and a `disk` path such as
+`warnings`, `sectorBytes` (4096), and a `disk` path such as
 `/exports/<snapshot>/disk`. Check `excluded` and
-`warnings` before connecting the Pi. In normal selection mode the initial disk
-is empty; `/catalog` lists selectable games, and applying a selection creates
-the disk used by the Pi. In automatic mode the initial disk represents the
-automatic defaults, not necessarily every conflicting version.
+`warnings` before connecting the Pi. `/catalog` lists games; the initial disk
+represents automatic defaults, not necessarily every conflicting version.
+To enable the control page and connect a Pi, use the
+[automatic library example](#automatic-god-library) below.
 
 The server exposes its disks using HTTP byte ranges. No padding file is needed. It reads ISO
 files without modifying them or creating a full extracted or disk-image copy.
 Keep the source files and the running server unchanged while the Xbox has the disk.
 
-By default, Xbox 360 content appears under `Games/ISOs/` using locally read XEX/XDBF
-titles and available title, disc, and media identifiers. Missing or unsupported
-metadata falls back to the filename with a warning; FAT-unsafe characters and
-duplicate names are handled and reported. `--iso-metadata-layout false` instead
-uses the source-relative hierarchy under `Games/`. For a compatible launcher,
-configure its scan path and depth for the selected layout.
-
-Original Xbox XDVDFS ISOs found in the same library are exposed under
-`Games/Original/`. The folder uses the title and title ID from `default.xbe`;
-FAT-incompatible characters and duplicate names are handled as for Xbox 360
-titles. If the certificate title is empty, the ISO filename is used and a
-warning is reported. The original executable and game files are streamed
-unchanged. This folder remains under `Games/Original/` even with
-`--iso-metadata-layout false`. Experimental GOD projection also supports original
-Xbox ISOs, using the native `00005000` content type and title-ID package name.
-USB visibility does not establish that an original Xbox title is playable on
-the console or its emulator.
+Xbox 360 ISO projections use content type `00007000`; original Xbox projections
+use `00005000`. Missing title metadata falls back to the filename with a
+warning. An ISO without a usable nonzero title ID is excluded. No extracted
+`Games/ISOs/` or `Games/Original/` folders are exported. USB visibility does
+not establish that an original Xbox title is playable on the console or its
+emulator.
 
 ### Existing GOD packages
 
-Add `--god-root "D:\Xbox360\GOD"` to any server command above, or use it
-without an ISO option for a GOD-only library. The directory is scanned
-recursively without following symbolic links or junctions. Put each package
-header beside its matching `.data` directory, for example:
+Add `--god-root "D:\Xbox360\GOD"` to an `--iso` or `--iso-root` command, or
+use it alone. The directory is scanned recursively without following symbolic
+links or junctions. Put each package header beside its matching `.data`
+directory, for example:
 
 ```text
 GOD/
@@ -124,63 +95,22 @@ are not verified. Incomplete, invalid, inaccessible, or duplicate packages are
 excluded and reported in the startup log and manifest; duplicate paths are
 compared case-insensitively. Inspect `excluded` before connecting the Pi.
 
-After changing source files, stop using the drive on the Xbox, restart the
-server, and reconnect the Pi so it discovers the new snapshot. This imports
-existing packages unchanged; it does not convert ISOs into GOD packages.
-
 Title extraction supports plaintext and AES-CBC-encrypted XEX resources in
 uncompressed, basic-compressed, or normal LZX-compressed images. LZX input is
 SHA-1 checked and bounded; see the [server notices](server/THIRD_PARTY_NOTICES.md)
 for decoder attribution. Exported executable bytes are not changed.
 
-Separately, `--god true` creates an **experimental**, unsigned and unlicensed
-GOD/SVOD projection; successful direct XEX launch does not prove GOD dashboard
-launch works. This option scans the image and stores hash metadata in the
-server cache (about 36 MiB for a 7.5 GB partition). `--cache <directory>`
-changes its location. Graceful shutdown removes that run's metadata; forced
-termination can leave it behind.
-It can be used alongside `--god-root`; outside automatic-library mode, if their native package paths collide,
-the existing package is excluded in favor of the generated projection.
+ISO-derived GOD/SVOD projections are **experimental**, unsigned and unlicensed.
+The server scans each image and stores persistent hash metadata in its cache;
+`--cache <directory>` changes its location. See
+[automatic library](#automatic-god-library) for cost and collision behavior.
 
 Standalone STFS packages found under `--god-root` or `--library-root` are also
 exposed unchanged under the native title ID and content type folders. Their
 header fields are checked, but package hashes, signatures and licenses are not
 validated. Arcade games, add-ons and title updates may require console or
 launcher configuration and suitable licenses; visibility does not prove they
-will launch. ISO games and imported packages are ordered together by relative
-source path, case-insensitively with a case-sensitive tie-breaker, and normally split
-into whole-item volumes just under 2 TiB. The server fails explicitly if any
-single item cannot fit or the library needs more than seven volumes. Check
-the manifest's `disks`, `excluded`, and startup logs.
-
-### Standalone GOD / 4K hardware experiment
-
-`--god-only true` implies `--god true` and exports native `Content/` packages
-without the extracted `Games/` view. Xbox 360 ISOs use `00007000`; original
-Xbox ISOs use `00005000`. Imported content remains unchanged. Duplicate generated
-package paths are excluded and reported rather than silently losing a game.
-Source disc metadata of `0/0` is preserved as unspecified and reported as a
-warning; it does not establish whether a title has additional discs. GOD header
-display titles longer than 63 UTF-16 code units are truncated without splitting
-surrogate pairs, with a warning; the catalog retains the full title.
-
-Start with 512-byte sectors to test generated-package compatibility separately.
-Then add `--sector-bytes 4096` to test 4K FAT32 (64 KiB clusters, maximum disk
-size 16 TiB minus one sector before filesystem overhead):
-
-```powershell
-dotnet run --project .\server\src\X360NetDrive.Server -- `
-  --iso "D:\Xbox360\Game.iso" --god-only true --sector-bytes 4096 `
-  --urls "http://192.168.1.50:8082"
-```
-
-The manifest reports the actual `sectorBytes`; the disk grows with its contents,
-so a small game does **not** by itself test addresses above 2 TiB. This mode is
-standalone only: do not combine `--god-only` with `--selection-only` unless using
-`--auto-library true` below. The Pi's selection API now accepts 4K GOD-only
-exports, but this standalone command does not offer that API. Standalone
-hardware testing still requires an isolated, read-only bridge with matching
-logical sector size, preserving the existing USB identity and selection.
+will launch. The library must fit one volume; check `excluded` and startup logs.
 
 Generated headers include the conventional unrestricted license descriptor,
 but remain unsigned: this does not create a Microsoft signature or entitlement.
@@ -200,21 +130,31 @@ above 4 TiB remain unverified; longer loading times were reported.
 
 ### Automatic GOD library
 
-`--auto-library true` is an experimental alternative to routine per-game mounting.
-It implies GOD-only and selection/control support, and defaults to 4096-byte
-sectors. Versions with distinct package paths are automatically included even
-when they share a title ID. Incomplete and unconfirmed disc sets are also
-included with warnings. The control page allows a choice between versions
-whose paths collide; no colliding version is chosen automatically. Complete, uniquely numbered native
-GOD disc sets with matching version/count and distinct media IDs are grouped;
-otherwise discs remain separate and unconfirmed. Xbox dashboards may merge
-versions that share a title ID, and coexistence does not prove they will launch.
+The server always uses the experimental automatic GOD library and
+4096-byte sectors. Versions with distinct package paths are automatically
+included even when they share a title ID. Incomplete and unconfirmed disc sets
+are also included with warnings. The control page allows a choice between
+versions whose paths collide; no colliding version is chosen automatically.
+Complete, uniquely numbered native GOD disc sets with matching version/count
+and distinct media IDs are grouped; otherwise discs remain separate and
+unconfirmed. Xbox dashboards may merge versions that share a title ID, and
+coexistence does not prove they will launch.
 
 Use the same control token setup described below:
 
 ```powershell
-.\X360NetDrive.Server.exe --library-root "D:\Xbox360\Games" --auto-library true --cache "D:\NetDriveCache" --urls "http://192.168.1.50:8081" --public-url "http://192.168.1.50:8081" --control-token-file "D:\private\x360-token.txt"
+.\X360NetDrive.Server.exe --library-root "D:\Xbox360\Games" --cache "D:\NetDriveCache" --urls "http://192.168.1.50:8081" --public-url "http://192.168.1.50:8081" --control-token-file "D:\private\x360-token.txt"
 ```
+
+Remove `--god`, `--god-only`, `--selection-only`, `--iso-metadata-layout`,
+`--auto-library`, and `--sector-bytes` from older server commands: these
+removed options cause startup to fail explicitly, including when set to their
+former defaults. The only geometry is 4096-byte sectors. Existing selections from the old
+manual mode may be stale or conflict; review and apply the library again.
+Non-conflicting games are now included automatically and cannot be individually
+disabled on the page. A library that previously fit as a manual selection may
+exceed the single-disk capacity and prevent startup; reduce the configured
+library while the Xbox is not using it, then restart.
 
 In `/control`, non-conflicting versions say **Automatically included**.
 Installer discs remain available alongside directly exposed content. Generated
@@ -250,10 +190,13 @@ Duplicate handling is deliberately conservative:
 
 The first scan reads every ISO game partition to build SVOD hash tables.
 Allow significant startup time and cache storage of roughly 0.49% of partition
-bytes (about 15 GiB for 3 TiB). Automatic mode retains checksummed hash indexes
+bytes (about 15 GiB for 3 TiB). The server retains checksummed hash indexes
 across restarts and reuses them without rereading the entire payload when source
 path, size, last-write time and partition bounds match. Keep sources immutable
 while serving them; this fingerprint is not a full source-content revalidation.
+Even with a warm cache, startup reopens ISO metadata and reads the full cached
+indexes to verify their checksums. Large libraries can therefore still take
+significant time to become ready.
 Unchanged native GOD packages do not need this conversion scan.
 Indexing uses a separate sequential-reading handle with one group of read-ahead;
 normal game serving retains random-access reads. This overlaps reads with hashing
@@ -263,16 +206,15 @@ An HDD already sustaining sequential throughput may see little or no speedup.
 A corrupt cache is explicitly reported, with the path to rebuild; recursive
 scans exclude that source instead of exporting invalid hash metadata. Stop the
 server before removing only the named invalid cache and restarting. Old persistent
-caches are not garbage-collected automatically. Other modes retain their existing
-per-run cache behavior.
+caches are not garbage-collected automatically.
 
 The automatic default library and each chosen version set must fit one FAT32
-disk: at most 16 TiB minus 4096 bytes in 4K mode, with 64 KiB clusters.
+disk: at most 16 TiB minus 4096 bytes, with 64 KiB clusters.
 Filesystem metadata and allocation reduce usable game capacity; only synthetic
-Xbox file reads, not game launches, have been verified above 4 TiB. Add
-`--sector-bytes 512` for the conservative geometry fallback (just under 2 TiB).
+Xbox file reads, not game launches, have been verified above 4 TiB.
 The FAT32 individual-file limit remains unchanged; generated SVOD parts fit it.
-Update both server and Pi software for the 4K control path. Do not switch a
+Update both server and Pi software together: the Pi rejects older 512-byte
+server manifests rather than reinterpreting them. Do not switch a
 live drive while the Xbox is using it. Original Xbox projections still require
 a compatible backwards-compatibility environment; original Xbox gameplay remains
 unverified. Stock-console content restrictions are unchanged.
@@ -280,39 +222,17 @@ unverified. Stock-console content restrictions are unchanged.
 ### Server-controlled selection
 
 The server hosts the selection page; the Pi runs an agent rather than a web
-page. This section describes normal selection mode; automatic mode has different
-empty-selection behavior as described above. Configure the same unique random
+page. Configure the same unique random
 token (32–128 ASCII letters, digits, underscores or hyphens) in the Pi bootfs
 `x360-admin-token.txt` and in a private file on the server. Use a securely generated token, for example
 `openssl rand -hex 32`, and restrict access to both files.
 
-Start the server with selection mode and the host address reachable by the Pi:
-
-```powershell
-.\X360NetDrive.Server.exe --library-root "D:\Xbox360\Games" --selection-only true --urls "http://192.168.1.50:8081" --public-url "http://192.168.1.50:8081" --control-token-file "D:\private\x360-token.txt"
-```
-
-Open `http://192.168.1.50:8081/control` and sign in as `admin` with the token.
-Select games, confirm that the Xbox is idle, and click **Apply selection**.
-Applying an empty selection disconnects USB and clears the saved selection.
-Use search and the Cards/List controls to navigate the library. Filtering does
-not deselect hidden games. The **All**, **Mounted**, and **Not mounted** filters
-use the last saved selection, which may still be shown as mounted after the
-Pi disconnects. Applying the selection reconnects USB. Available
-titles, IDs, disc information, package descriptions and embedded icons are
-read locally. Original Xbox icons are not currently extracted; missing metadata
-and artwork are omitted.
-
-In normal selection mode, games are grouped by platform and title ID; choose at
-most one version per game. Playable discs with matching, unambiguous disc-set metadata and executable
-versions are mounted together. Duplicate disc copies or incomplete metadata
-cannot be paired safely and remain separate options; missing discs and
-unconfirmed sets are indicated on the page. A disc explicitly named as an
-install disc is hidden from the chooser only when supported content was found
-and the scan had no failures, duplicate destinations, unprocessed installer
-configuration or root-level title updates. Other possible installers stay
-selectable. Existing saved selections with conflicting
-versions or newly hidden install discs are flagged for review.
+Start the server using the [automatic library example](#automatic-god-library)
+with a host address reachable by the Pi. Open `http://192.168.1.50:8081/control`
+and sign in as `admin` with the token. Use search and the Cards/List controls
+to navigate the library. Filtering does not change hidden choices. Review
+conflicts, confirm the Xbox is idle, and click **Apply active versions**.
+The page's status does not prove that the Xbox has mounted the drive.
 
 The server discovers a matching agent using authenticated IPv4 broadcast on
 UDP port 49832 and connects to its TCP control port (8080 by default). Allow
@@ -321,14 +241,14 @@ if unavailable or more than one agent shares the token, add
 `--pi-url "http://<Pi-IP>:8080"` to choose the Pi explicitly.
 The server does not reconnect USB merely because it discovers the Pi.
 
-The selection can include ISOs, existing GOD games,
+The automatic library can include ISOs, existing GOD games,
 arcade games and demos. Other imported content with matching nonzero title IDs,
 including add-ons and title updates, is included automatically; a missing or
 incorrect title ID prevents matching. Inspect the source filenames for GOD
 and arcade items where a display title is unavailable. Rescan the USB drive in
 your dashboard after switching selections; cached game entries may be stale.
 
-In selection mode, the server also scans an ISO's `Content` tree for supported
+The server also scans an ISO's `Content` tree for supported
 STFS add-on packages. Their own title IDs determine which games list and
 automatically include them, even when the installer executable has a different
 title ID. The page shows package names and sources; duplicate destinations and
@@ -344,19 +264,14 @@ version. These identifiers do not by themselves prove compatibility or that the
 Xbox will recognize an update. Updates already installed on the console are
 not inspected.
 
-Outside automatic-library mode, the selection and its matching content must fit one 512-byte-sector FAT32
-volume (just under 2 TiB); each file must fit FAT32's file-size limit.
 Oversized or invalid selections are rejected before the current USB is
 disconnected. Returning to the dashboard and confirming the drive is idle is
 required before applying a selection. The server saves the last accepted
 selection in its cache (`--selection-state` overrides its path); the Pi also
 stores it for source reconnects. Changes to the host library still require
 restarting the server and reconnecting the Pi. If a previously selected game
-disappears, update the selection before reconnecting.
-In normal selection mode, to disconnect the drive, clear the selection and apply
-it. On success, this clears both the server's saved game selection and the Pi's
-saved source. To reconnect, select games and apply the selection again. The
-page has no separate button to disconnect while retaining the saved selection.
+disappears, update the choices before reconnecting. The page has no separate
+disconnect button; an empty choice list applies automatic defaults.
 
 The shared token protects the control endpoints, not the disk, catalog or
 selection APIs. HTTP sends the token in cleartext, including on the local
@@ -421,8 +336,7 @@ USB drive. Older profile files, card-configured server URLs and multi-volume
 exports are no longer used: configure the token and mount a fresh selection
 from the server. No existing files are automatically migrated or deleted.
 
-The single USB disk normally reports 2 TiB minus one sector (2,199,023,255,040 bytes)
-with 512-byte sectors. A 4K GOD-only selection reports 4 TiB minus 4096 bytes
+With 4K sectors, the USB disk reports 4 TiB minus 4096 bytes
 (4,398,046,507,008 bytes) when its source fits; larger sources report 16 TiB
 minus 4096 bytes (17,592,186,040,320 bytes). Near-16 TiB synthetic file reads
 were verified on a modified Xbox, but game launches at that size remain unverified
@@ -439,24 +353,10 @@ Each FAT32 file remains limited to 4,294,967,295 bytes.
 3. Power on the Xbox. Wait for Wi-Fi and the bridge; availability depends on
    network and host startup. The Xbox assigns the USB drive index, which may
    change after reconnecting.
-4. Browse the USB drive using a compatible dashboard/launcher. Direct XEX
-   launch was tested on a modified Xbox with XBDM; the bridge does not override
-   stock-console restrictions.
-
-For an XBDM client using the extracted ISO view, the server manifest's
-`games[].launchPath` identifies the virtual executable. In selection mode,
-the game must also be included in the currently applied selection. After
-confirming the Xbox's current USB index, an example command is:
-
-```text
-magicboot title="USB0:\Games\ISOs\My Game [12345678][9ABCDEF0]\default.xex" directory="USB0:\Games\ISOs\My Game [12345678][9ABCDEF0]"
-```
-
-`xbeinfo running` and `getexecstate` can help confirm which executable is
-running; acceptance of a launch command alone does not prove a game started.
-In GOD-only and automatic modes, `launchPath` instead points to a generated
-package header, not a directly launchable `default.xex`; this command does not
-apply.
+4. Browse the USB drive using a compatible dashboard/launcher. The manifest's
+   `games[].launchPath` for an ISO points to a GOD package header, not a
+   directly launchable `default.xex`. The bridge does not override stock-console
+   restrictions.
 
 The image uses a read-only root overlay to reduce SD-card write exposure, but
 it is not a guarantee against corruption or data loss. Shut down cleanly when
@@ -466,9 +366,8 @@ write to the boot partition and weaken this protection.
 ## Updating content
 
 Do not change source files or the virtual layout while the Xbox is using it.
-Stop using the disk and disconnect it first: in normal selection mode, apply an
-empty selection; in automatic mode, shut down the Xbox and unplug the Pi as
-described above. Update the ISOs or server options, then restart the server.
+Stop using the disk and disconnect it first: shut down the Xbox and unplug the
+Pi as described above. Update the ISOs or server options, then restart the server.
 
 If the Pi was unplugged, reconnect it before using the control page; it will
 attempt to recreate its saved selection when it starts. Wait for the server to

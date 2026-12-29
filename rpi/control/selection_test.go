@@ -37,15 +37,13 @@ func TestDiscoverSelectionRejectsUnsafeDiskManifests(t *testing.T) {
 		readOnly bool
 		godOnly  bool
 	}{
-		{"foreign origin", "http://other.test/exports/123456789012345678901234/disk", 8192, 512, true, false},
-		{"numbered disk", "/exports/123456789012345678901234/disk-1", 8192, 512, true, false},
-		{"query", "/exports/123456789012345678901234/disk?x=1", 8192, 512, true, false},
-		{"unaligned", "/exports/123456789012345678901234/disk", 8193, 512, true, false},
-		{"too large", "/exports/123456789012345678901234/disk", 2199023255552, 512, true, false},
-		{"empty", "/exports/123456789012345678901234/disk", 0, 512, true, false},
-		{"wrong sector", "/exports/123456789012345678901234/disk", 8192, 4096, true, false},
-		{"missing sector", "/exports/123456789012345678901234/disk", 8192, 0, true, false},
-		{"writable", "/exports/123456789012345678901234/disk", 8192, 512, false, false},
+		{"foreign origin", "http://other.test/exports/123456789012345678901234/disk", 8192, 4096, true, true},
+		{"numbered disk", "/exports/123456789012345678901234/disk-1", 8192, 4096, true, true},
+		{"query", "/exports/123456789012345678901234/disk?x=1", 8192, 4096, true, true},
+		{"unaligned", "/exports/123456789012345678901234/disk", 8193, 4096, true, true},
+		{"too large", "/exports/123456789012345678901234/disk", 17592186044416, 4096, true, true},
+		{"empty", "/exports/123456789012345678901234/disk", 0, 4096, true, true},
+		{"writable", "/exports/123456789012345678901234/disk", 8192, 4096, false, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -61,7 +59,7 @@ func TestDiscoverSelectionRejectsUnsafeDiskManifests(t *testing.T) {
 	}
 }
 
-func TestDiscoverSelectionAcceptsLegacy512AndValidatedGodOnly4KManifests(t *testing.T) {
+func TestDiscoverSelectionRejectsLegacy512AndAcceptsOnlyValidatedGodOnly4KManifests(t *testing.T) {
 	tests := []struct {
 		name     string
 		bytes    int64
@@ -70,8 +68,9 @@ func TestDiscoverSelectionAcceptsLegacy512AndValidatedGodOnly4KManifests(t *test
 		godOnly  bool
 		wantErr  bool
 	}{
-		{"legacy 512 maximum", 2199023255040, 512, true, false, false},
-		{"legacy 512 exceeds maximum", 2199023255552, 512, true, false, true},
+		{"legacy 512 maximum", 2199023255040, 512, true, false, true},
+		{"512 with GOD-only flag", 2199023255040, 512, true, true, true},
+		{"missing sector", 8192, 0, true, true, true},
 		{"4K minimum", 4096, 4096, true, true, false},
 		{"4K aligned interior", 8192, 4096, true, true, false},
 		{"4K 4 TiB padding boundary", 4398046507008, 4096, true, true, false},
@@ -105,33 +104,24 @@ func TestDiscoverSelectionAcceptsLegacy512AndValidatedGodOnly4KManifests(t *test
 	}
 }
 
-func TestPrepareSourcesWritesSectorBytesOnlyForFourKilobyteSource(t *testing.T) {
-	for _, sectorBytes := range []int{512, 4096} {
-		t.Run(fmt.Sprintf("%d-byte sectors", sectorBytes), func(t *testing.T) {
-			body := fmt.Sprintf(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"sectorBytes":%d,"readOnly":true,"godOnly":%t}`,
-				sectorBytes, sectorBytes == 4096)
-
-			dir := t.TempDir()
-			config := filepath.Join(dir, "selection.json")
-			state := filepath.Join(dir, "state")
-			if err := saveSelection(config, &selection{ServerURL: "http://server.test", Games: []string{}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := prepareSources(context.Background(), config, state, manifestClient(body)); err != nil {
-				t.Fatalf("prepare source: %v", err)
-			}
-			got, err := os.ReadFile(filepath.Join(state, "source.conf"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := "DISK_URL='http://server.test/exports/123456789012345678901234/disk'\n"
-			if sectorBytes == 4096 {
-				want += "SECTOR_BYTES=4096\n"
-			}
-			if string(got) != want {
-				t.Fatalf("source config = %q, want %q", got, want)
-			}
-		})
+func TestPrepareSourcesWritesExplicitFourKilobyteGeometry(t *testing.T) {
+	body := `{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"sectorBytes":4096,"readOnly":true,"godOnly":true}`
+	dir := t.TempDir()
+	config := filepath.Join(dir, "selection.json")
+	state := filepath.Join(dir, "state")
+	if err := saveSelection(config, &selection{ServerURL: "http://server.test", Games: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSources(context.Background(), config, state, manifestClient(body)); err != nil {
+		t.Fatalf("prepare source: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(state, "source.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "DISK_URL='http://server.test/exports/123456789012345678901234/disk'\nSECTOR_BYTES=4096\n"
+	if string(got) != want {
+		t.Fatalf("source config = %q, want %q", got, want)
 	}
 }
 
@@ -172,7 +162,7 @@ func TestMountStopFailurePreservesSavedSelection(t *testing.T) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		return "", fmt.Errorf("stop failed")
 	})
-	c.client = manifestClient(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true,"sectorBytes":512}`)
+	c.client = manifestClient(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true,"sectorBytes":4096,"godOnly":true}`)
 	old := &selection{ServerURL: "http://old.test", Games: []string{}}
 	if err := saveSelection(c.configFile, old); err != nil {
 		t.Fatal(err)

@@ -32,13 +32,13 @@ def main():
     parser = argparse.ArgumentParser(description="Check an NBD export before padding.")
     parser.add_argument("socket")
     parser.add_argument("maximum", type=int)
-    parser.add_argument("--sector-bytes", type=int, choices=(512, 4096), default=512)
+    sector_bytes = 4096
     args = parser.parse_args()
     try:
         size = export_size(args.socket)
-        if args.maximum <= 0 or args.maximum % args.sector_bytes:
-            raise ValueError(f"maximum {args.maximum} is invalid for {args.sector_bytes}-byte sectors")
-        if size == 0 or size % args.sector_bytes or size > args.maximum:
+        if args.maximum <= 0 or args.maximum % sector_bytes:
+            raise ValueError(f"maximum {args.maximum} is invalid for {sector_bytes}-byte sectors")
+        if size == 0 or size % sector_bytes or size > args.maximum:
             raise ValueError(f"source size {size} is invalid or exceeds {args.maximum} bytes")
     except (OSError, ValueError) as error:
         print(f"Cannot use NBD export: {error}", file=sys.stderr)

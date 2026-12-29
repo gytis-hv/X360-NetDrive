@@ -20,131 +20,6 @@ namespace X360NetDrive.Server.Tests;
 public sealed class IsoLibraryTests
 {
     [Fact]
-    public void LibraryCapacity_SplitsWholeItemsInAlphabeticalSourceOrder()
-    {
-        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
-        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
-        var content = new VirtualDirectory("Content", DateTimeOffset.UnixEpoch);
-        root.Add(games);
-        root.Add(content);
-        var iso = new VirtualDirectory("IsoGame", DateTimeOffset.UnixEpoch);
-        iso.Add(new SparseVirtualFile("default.xex", 1024L * 1024 * 1024));
-        games.Add(iso);
-        content.Add(new SparseVirtualFile("arcade", 1536L * 1024 * 1024));
-        content.Add(new SparseVirtualFile("god", 4096));
-        var parts = new VirtualDirectory("god.data", DateTimeOffset.UnixEpoch);
-        parts.Add(new SparseVirtualFile("Data0000", 1024L * 1024 * 1024));
-        content.Add(parts);
-        content.Add(new SparseVirtualFile("small", 1));
-        var items = new[]
-        {
-            new LibraryItem("d-small", "content", 1, ["Content/small"]),
-            new LibraryItem("c-god", "god", 0, ["Content/god", "Content/god.data"]),
-            new LibraryItem("b-iso", "iso", 0, ["Games/IsoGame"]),
-            new LibraryItem("a-arcade", "content", 0, ["Content/arcade"])
-        };
-
-        var volumes = LibraryCapacity.Split(root, items, 3L * 1024 * 1024 * 1024);
-        Assert.Equal(2, volumes.Length);
-        Assert.Equal(new[] { "a-arcade", "b-iso" }, volumes[0].Items.Select(item => item.Source));
-        Assert.Equal(new[] { "c-god", "d-small" }, volumes[1].Items.Select(item => item.Source));
-        Assert.NotNull(volumes[0].Root.Find("Content/arcade"));
-        Assert.NotNull(volumes[0].Root.Find("Games/IsoGame/default.xex"));
-        Assert.Null(volumes[0].Root.Find("Content/god"));
-        Assert.Null(volumes[0].Root.Find("Content/god.data"));
-        Assert.NotNull(volumes[1].Root.Find("Content/god"));
-        Assert.NotNull(volumes[1].Root.Find("Content/god.data/Data0000"));
-        Assert.NotNull(volumes[1].Root.Find("Content/small"));
-        var exact = new Fat32Disk(volumes[0].Root).Length;
-        Assert.Equal(2, LibraryCapacity.Split(root, items, exact)[0].Items.Length);
-        Assert.Single(LibraryCapacity.Split(root, items, exact - Fat32Disk.SectorSize)[0].Items);
-        Assert.Single(LibraryCapacity.Split(root, items, Fat32Disk.MaximumDiskBytes));
-        Assert.Contains("maximum of 1", Assert.Throws<InvalidDataException>(() =>
-            LibraryCapacity.Split(root, items, 3L * 1024 * 1024 * 1024, 1)).Message);
-        Assert.Contains("a-arcade", Assert.Throws<InvalidDataException>(() =>
-            LibraryCapacity.Split(root, items, 1024)).Message);
-    }
-
-    [Fact]
-    public void LibraryCapacity_AllowsSevenVolumesAndRejectsAnEighth()
-    {
-        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
-        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
-        root.Add(games);
-        var items = new List<LibraryItem>();
-        for (var index = 0; index < 8; index++)
-        {
-            var name = $"game{index}";
-            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
-            game.Add(new SparseVirtualFile("default.xex", 1536L * 1024 * 1024));
-            games.Add(game);
-            items.Add(new LibraryItem(name, "iso", index, [$"Games/{name}"]));
-        }
-        const long capacity = 3L * 1024 * 1024 * 1024;
-        var seven = LibraryCapacity.Split(root, items.Take(7), capacity);
-        Assert.Equal(7, seven.Length);
-        Assert.All(seven, volume => Assert.Single(volume.Items));
-        Assert.Contains("maximum of 7", Assert.Throws<InvalidDataException>(() =>
-            LibraryCapacity.Split(root, items, capacity)).Message);
-    }
-
-    [Fact]
-    public void LibraryCapacity_ReservesEachLaterVolumesAdvertisedSize()
-    {
-        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
-        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
-        root.Add(games);
-        var items = new List<LibraryItem>();
-        for (var index = 0; index < 3; index++)
-        {
-            var name = $"game{index}";
-            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
-            game.Add(new SparseVirtualFile("default.xex", (index == 0 ? 2L : 1L) * 1024 * 1024 * 1024));
-            games.Add(game);
-            items.Add(new LibraryItem(name, "iso", index, [$"Games/{name}"]));
-        }
-        var twoGames = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
-        var remainingGames = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
-        remainingGames.Add(games.Find("game1")!);
-        remainingGames.Add(games.Find("game2")!);
-        twoGames.Add(remainingGames);
-        const long step = 64L * 1024 * 1024;
-        var limit = new Fat32Disk(twoGames).Length + step;
-
-        var exact = LibraryCapacity.Split(root, items, limit);
-        Assert.Equal(2, exact.Length);
-        Assert.Equal(new[] { "game1", "game2" }, exact[1].Items.Select(item => item.Source));
-
-        var below = LibraryCapacity.Split(root, items, limit - Fat32Disk.SectorSize);
-        Assert.Equal(3, below.Length);
-        Assert.Equal(new[] { "game0", "game1", "game2" }, below.SelectMany(volume => volume.Items).Select(item => item.Source));
-        Assert.All(below, volume => Assert.Single(volume.Items));
-        for (var index = 0; index < below.Length; index++)
-            Assert.True(new Fat32Disk(below[index].Root).Length <= limit - Fat32Disk.SectorSize - index * step);
-    }
-
-    [Fact]
-    public void LibraryCapacity_RejectsItemTooLargeForItsAssignedVolume()
-    {
-        var root = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
-        var games = new VirtualDirectory("Games", DateTimeOffset.UnixEpoch);
-        root.Add(games);
-        var items = new List<LibraryItem>();
-        foreach (var (name, size) in new[] { ("small", 128L * 1024 * 1024), ("large", 2L * 1024 * 1024 * 1024) })
-        {
-            var game = new VirtualDirectory(name, DateTimeOffset.UnixEpoch);
-            game.Add(new SparseVirtualFile("default.xex", size));
-            games.Add(game);
-            items.Add(new LibraryItem(name == "small" ? "a" : "b", "iso", items.Count, [$"Games/{name}"]));
-        }
-
-        var error = Assert.Throws<InvalidDataException>(() =>
-            LibraryCapacity.Split(root, items, 2L * 1024 * 1024 * 1024 + 20L * 1024 * 1024));
-        Assert.Contains("volume 2", error.Message);
-        Assert.Contains(": b", error.Message);
-    }
-
-    [Fact]
     public async Task OpenAsync_CombinesOriginalAnd360IsosGodArcadeAndAddons()
     {
         using var temp = new TemporaryDirectory();
@@ -156,15 +31,21 @@ public sealed class IsoLibraryTests
         var arcade = WriteContentPackage(root, "arcade", "arcadefile", 0x58410957, 0x000d0000);
         WriteContentPackage(root, "addon", "addonfile", 0x58410957, 2);
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         Assert.Empty(library.Excluded);
-        Assert.Equal(2, library.Games.Count);
-        Assert.Contains(library.Games, game => game.LaunchPath.StartsWith("Games/ISOs/", StringComparison.Ordinal));
-        Assert.Contains(library.Games, game => game.LaunchPath.StartsWith("Games/Original/", StringComparison.Ordinal));
-        Assert.Single(library.GodPackages);
-        Assert.Equal(2, library.ContentPackages.Count);
+        Assert.Equal(library.Games, library.Volume.Games);
+        Assert.Equal(library.GodPackages, library.Volume.GodPackages);
+        Assert.Equal(library.ContentPackages, library.Volume.ContentPackages);
+        Assert.Equal(2, library.Volume.Games.Length);
+        Assert.Contains(library.Volume.Games, game =>
+            game.LaunchPath == "Content/0000000000000000/00000001/00007000/00000002");
+        Assert.Contains(library.Volume.Games, game =>
+            game.LaunchPath == "Content/0000000000000000/56550022/00005000/56550022");
+        var imported = Assert.Single(library.Volume.GodPackages);
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(imported.PackagePath));
+        Assert.Equal(2, library.Volume.ContentPackages.Length);
         var file = Assert.IsAssignableFrom<VirtualFile>(
             library.Root.Find("Content/0000000000000000/58410957/000D0000/arcadefile"));
         var actual = new byte[file.Length];
@@ -185,7 +66,7 @@ public sealed class IsoLibraryTests
         data[0x379] = 0;
         await File.WriteAllBytesAsync(invalid, data);
 
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
         Assert.Single(library.ContentPackages);
         Assert.Contains(library.Excluded, item => item.Reason.Contains("Duplicate content", StringComparison.Ordinal));
@@ -199,11 +80,11 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "library");
         var path = WriteContentPackage(root, "arcade", "package", 0x58410957, 0x000d0000);
         string before;
-        using (var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using (var library = await IsoLibrary.OpenAsync(null, null, null,
                    Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root))
             before = library.Snapshot;
         File.SetLastWriteTimeUtc(path, FixedTime.AddMinutes(1));
-        using var changed = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var changed = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
         Assert.NotEqual(before, changed.Snapshot);
     }
@@ -214,7 +95,7 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "packages");
         var files = WriteExistingGod(root, "downloads/nested", "F80225C335658B915BCE", 0x44500802, 0x7000);
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         Assert.Empty(library.Games);
@@ -229,11 +110,10 @@ public sealed class IsoLibraryTests
         await part.ReadExactlyAsync(0, partBytes);
         Assert.Equal(await File.ReadAllBytesAsync(files.Header), headerBytes);
         Assert.Equal(await File.ReadAllBytesAsync(files.Part), partBytes);
-        Assert.Null(library.Root.Find("Games/ISOs"));
     }
 
     [Fact]
-    public async Task OpenAsync_CombinesIsoAndGodAndRejectsIncompleteAndDuplicatePackages()
+    public async Task OpenAsync_CombinesIsoAndGodAndSeparatesIncompleteFromDuplicatePackages()
     {
         using var temp = new TemporaryDirectory();
         var isoRoot = Path.Combine(temp.Path, "isos");
@@ -243,15 +123,23 @@ public sealed class IsoLibraryTests
         WriteExistingGod(godRoot, "b", "package", 0x12345678, 0x7000);
         var incomplete = WriteExistingGod(godRoot, "c", "broken", 0xabcdef01, 0x5000);
         File.Delete(incomplete.Part);
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false, godRoot: godRoot);
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: godRoot);
 
-        Assert.Equal("Games/game/default.xex", Assert.Single(library.Games).LaunchPath);
-        Assert.Equal("Content/0000000000000000/12345678/00007000/PACKAGE",
-            Assert.Single(library.GodPackages).PackagePath);
-        Assert.Equal(2, library.Excluded.Count);
-        Assert.Contains(library.Excluded, item => item.Reason.Contains("Duplicate GOD", StringComparison.Ordinal));
-        Assert.Contains(library.Excluded, item => item.Reason.Contains("header requires", StringComparison.Ordinal));
+        var generated = Assert.Single(library.Volume.Games);
+        Assert.Equal("Content/0000000000000000/00000001/00007000/00000002", generated.LaunchPath);
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(generated.LaunchPath));
+        Assert.Equal(2, library.GodPackages.Count);
+        var imported = Assert.Single(library.Volume.GodPackages);
+        Assert.Equal("a/PACKAGE.data", imported.Source);
+        Assert.Equal("Content/0000000000000000/12345678/00007000/PACKAGE", imported.PackagePath);
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(imported.PackagePath));
+        var duplicate = Assert.Single(library.Duplicates);
+        Assert.Equal("b/package.data", duplicate.Source);
+        Assert.Equal(imported.Source, duplicate.CanonicalSource);
+        var excluded = Assert.Single(library.Excluded);
+        Assert.Equal("c/broken.data", excluded.Source);
+        Assert.Contains("header requires", excluded.Reason, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -261,11 +149,11 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "god");
         var files = WriteExistingGod(root, "game", "package", 0x12345678, 0x5000);
         string before;
-        using (var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using (var library = await IsoLibrary.OpenAsync(null, null, null,
                    Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root))
             before = library.Snapshot;
         File.SetLastWriteTimeUtc(files.Part, FixedTime.AddMinutes(1));
-        using var changed = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var changed = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
         Assert.NotEqual(before, changed.Snapshot);
         Assert.Contains("/00005000/", Assert.Single(changed.GodPackages).PackagePath, StringComparison.Ordinal);
@@ -300,7 +188,7 @@ public sealed class IsoLibraryTests
         var orphan = WriteExistingGod(root, "bad", "orphan", 0x12345679, 0x7000);
         File.Delete(orphan.Part);
         Directory.Delete(orphan.Header + ".data");
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         Assert.Single(library.GodPackages);
@@ -318,7 +206,7 @@ public sealed class IsoLibraryTests
         File.Delete(missing.Header);
         var gap = WriteExistingGod(root, "gap", "package", 3, 0x7000);
         File.Move(gap.Part, Path.Combine(Path.GetDirectoryName(gap.Part)!, "Data0001"));
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         Assert.Single(library.GodPackages);
@@ -327,31 +215,40 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_GeneratedGodTakesPrecedenceOverImportedCollision()
+    public async Task OpenAsync_GeneratedAndImportedGodConflictUntilExplicitlySelected()
     {
         using var temp = new TemporaryDirectory();
         var isoRoot = Path.Combine(temp.Path, "isos");
         WriteIso(isoRoot, "game.iso", 1, 2, 1, 1, 0x51);
         var godRoot = Path.Combine(temp.Path, "god");
         WriteExistingGod(godRoot, "game", "00000002", 1, 0x7000);
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, true,
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: godRoot);
 
-        Assert.Equal("Content/0000000000000000/00000001/00007000/00000002",
-            Assert.Single(library.Games).GodPackage);
-        Assert.Empty(library.GodPackages);
-        Assert.Contains(library.Excluded, item => item.Reason.Contains("Duplicate GOD", StringComparison.Ordinal));
+        const string packagePath = "Content/0000000000000000/00000001/00007000/00000002";
+        Assert.Equal(packagePath, Assert.Single(library.Games).GodPackage);
+        Assert.Equal(packagePath, Assert.Single(library.GodPackages).PackagePath);
+        Assert.Empty(library.Excluded);
+        Assert.Empty(library.Duplicates);
+        Assert.Empty(library.ResolveSelection([]));
+        Assert.Null(library.Root.Find(packagePath));
+        var generated = Assert.Single(library.Catalog, game => game.Kind == "iso");
+        var imported = Assert.Single(library.Catalog, game => game.Kind == "god");
+        var conflict = Assert.Throws<ArgumentException>(() => library.ProjectSelection([generated.Id, imported.Id]));
+        Assert.Contains(packagePath, conflict.Message);
+        Assert.Contains(generated.Source, conflict.Message);
+        Assert.Contains(imported.Source, conflict.Message);
     }
 
     [Fact]
-    public async Task OpenAsync_GodOnlyExportsXbox360PackageWithoutGamesTree()
+    public async Task OpenAsync_ExportsXbox360PackageWithoutGamesTree()
     {
         using var temp = new TemporaryDirectory();
         var isoRoot = Path.Combine(temp.Path, "isos");
         WriteIso(isoRoot, "game.iso", 0x12345678, 0x55667788, 1, 1, 0x51);
 
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godOnly: true);
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var packagePath = "Content/0000000000000000/12345678/00007000/55667788";
         var header = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(packagePath));
@@ -377,8 +274,8 @@ public sealed class IsoLibraryTests
         var isoPath = WriteIso(temp.Path, "game.iso", 0x12345678, 0x55667788, 1, 1, 0x51);
         var cache = Path.Combine(temp.Path, "cache");
 
-        using var library = await IsoLibrary.OpenAsync(isoPath, null, null, true, cache,
-            NullLogger.Instance, isoMetadataLayout: false);
+        using var library = await IsoLibrary.OpenAsync(isoPath, null, null, cache,
+            NullLogger.Instance);
 
         var data = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(
             "Content/0000000000000000/12345678/00007000/55667788.data/Data0000"));
@@ -388,7 +285,7 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_GodOnlyProjectsOriginalXboxWithNormalizedDiscMetadata()
+    public async Task OpenAsync_ProjectsOriginalXboxWithNormalizedDiscMetadata()
     {
         using var temp = new TemporaryDirectory();
         var isoRoot = Path.Combine(temp.Path, "isos");
@@ -396,8 +293,8 @@ public sealed class IsoLibraryTests
         WriteIso(isoRoot, "original.iso", 0, 0, 0, 0, 0x52,
             executableOverride: xbe, executableName: "default.xbe");
 
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godOnly: true);
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var packagePath = "Content/0000000000000000/56550022/00005000/56550022";
         var header = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(packagePath));
@@ -419,47 +316,49 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_RejectsGodOnlySelectionAndFourKilobyteNonGodOnlyGeometry()
+    public async Task OpenAsync_AutomaticLibraryProjectsOriginalXboxAsGod()
     {
         using var temp = new TemporaryDirectory();
-        var iso = WriteIso(temp.Path, "game.iso", 1, 2, 1, 1, 0x53);
-        var cache = Path.Combine(temp.Path, "cache");
+        var isoRoot = Path.Combine(temp.Path, "isos");
+        WriteIso(isoRoot, "original.iso", 0, 0, 0, 0, 0x52,
+            executableOverride: CreateOriginalExecutable(0x56550022, "Original"), executableName: "default.xbe");
 
-        await Assert.ThrowsAsync<ArgumentException>(() => IsoLibrary.OpenAsync(
-            iso, null, null, false, cache, NullLogger.Instance, selectionOnly: true, godOnly: true));
-        await Assert.ThrowsAsync<ArgumentException>(() => IsoLibrary.OpenAsync(
-            iso, null, null, false, cache, NullLogger.Instance, sectorBytes: 4096));
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+
+        const string packagePath = "Content/0000000000000000/56550022/00005000/56550022";
+        var selected = library.ProjectSelection([]);
+        Assert.Null(selected.Find("Games"));
+        Assert.IsAssignableFrom<VirtualFile>(selected.Find(packagePath));
+        Assert.Equal((byte)0x52, await ReadGodPayloadAsync(selected, packagePath));
+        Assert.Equal(packagePath, Assert.Single(library.Volume.Games).LaunchPath);
     }
 
     [Fact]
-    public async Task OpenAsync_AutoLibraryImpliesGodOnlySelectionAndKeepsApiGeometryExplicit()
+    public async Task OpenAsync_DefaultAndSelectedGodExportsUseFixedFourKilobyteGeometry()
     {
         using var temp = new TemporaryDirectory();
-        var root = Path.Combine(temp.Path, "isos");
-        WriteIso(root, "automatic.iso", 0x11111111, 0x22222222, 1, 1, 0x53);
+        var iso = WriteIso(temp.Path, "automatic.iso", 0x11111111, 0x22222222, 1, 1, 0x53);
 
-        using var defaultGeometry = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache-512"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(iso, null, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
-        Assert.True(defaultGeometry.AutoLibrary);
-        Assert.True(defaultGeometry.SelectionOnly);
-        Assert.True(defaultGeometry.GodOnly);
-        Assert.Equal(512, defaultGeometry.SectorBytes);
-        Assert.Null(defaultGeometry.Root.Find("Games"));
-        var automaticGame = Assert.Single(defaultGeometry.Catalog);
-        var automaticPackage = Assert.Single(defaultGeometry.Games, game => game.Source == automaticGame.Source)
-            .GodPackage!;
-        Assert.Equal(new[] { automaticGame.Id }, defaultGeometry.ResolveSelection([]));
-        Assert.IsAssignableFrom<VirtualFile>(defaultGeometry.ProjectSelection([]).Find(automaticPackage));
-        Assert.Equal(512, new Fat32Disk(defaultGeometry.Root, sectorBytes: defaultGeometry.SectorBytes).SectorBytes);
-
-        using var fourKGeometry = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache-4096"), NullLogger.Instance, sectorBytes: 4096, autoLibrary: true);
-
-        Assert.True(fourKGeometry.AutoLibrary);
-        Assert.True(fourKGeometry.GodOnly);
-        Assert.Equal(4096, fourKGeometry.SectorBytes);
-        Assert.Equal(4096, new Fat32Disk(fourKGeometry.Root, sectorBytes: fourKGeometry.SectorBytes).SectorBytes);
+        Assert.Null(library.Root.Find("Games"));
+        var automaticGame = Assert.Single(library.Catalog);
+        var automaticPackage = Assert.Single(library.Volume.Games).LaunchPath;
+        Assert.Equal(new[] { automaticGame.Id }, library.ResolveSelection([]));
+        foreach (var root in new[] { library.Root, library.ProjectSelection([]) })
+        {
+            Assert.IsAssignableFrom<VirtualFile>(root.Find(automaticPackage));
+            var disk = new Fat32Disk(root);
+            var mbr = new byte[512];
+            var bpb = new byte[512];
+            await disk.ReadExactlyAsync(0, mbr);
+            var partitionLba = BinaryPrimitives.ReadUInt32LittleEndian(mbr.AsSpan(454));
+            await disk.ReadExactlyAsync(partitionLba * 4096L, bpb);
+            Assert.Equal(4096, disk.SectorBytes);
+            Assert.Equal((ushort)4096, BinaryPrimitives.ReadUInt16LittleEndian(bpb.AsSpan(11)));
+        }
     }
 
     [Fact]
@@ -473,9 +372,9 @@ public sealed class IsoLibraryTests
         WriteExistingGod(root, "imports", mediaId.ToString("x8"), titleId, 0x7000, mediaId: mediaId);
         WriteIso(root, "independent.iso", titleId, 0xAAAA0002, 1, 1, 0x82);
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false,
-            godRoot: root, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance,
+            godRoot: root);
 
         Assert.Empty(library.Duplicates);
         Assert.Equal(3, library.Catalog.Count);
@@ -533,18 +432,17 @@ public sealed class IsoLibraryTests
         var godRoot = Path.Combine(temp.Path, "imports");
         WriteIso(isoRoot, "matching.iso", 0x12345678, 0x55667788, 1, 1, 0x91);
         string packagePath;
-        using (var generated = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-                   Path.Combine(temp.Path, "generate-cache"), NullLogger.Instance,
-                   isoMetadataLayout: false, godOnly: true))
+        using (var generated = await IsoLibrary.OpenAsync(null, isoRoot, null,
+                   Path.Combine(temp.Path, "generate-cache"), NullLogger.Instance))
         {
             var game = Assert.Single(generated.Games);
             packagePath = game.GodPackage!["Content/".Length..];
             await CopyGodPackageAsync(generated.Root, game.GodPackage!, godRoot);
         }
 
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance, isoMetadataLayout: false,
-            godRoot: godRoot, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance,
+            godRoot: godRoot);
 
         var duplicate = Assert.Single(library.Duplicates);
         var canonical = Assert.Single(library.Catalog);
@@ -574,8 +472,8 @@ public sealed class IsoLibraryTests
         changedHeader[0x37A] = 0x06;
         await File.WriteAllBytesAsync(second.Header, changedHeader);
 
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         Assert.Equal(2, library.Catalog.Count);
         Assert.Empty(library.Duplicates);
@@ -619,8 +517,8 @@ public sealed class IsoLibraryTests
         WriteExistingGod(root, "bad-number2", "30000002", 0x12345678, 0x7000,
             mediaId: 0x30000002, version: 12, discNumber: 2, discCount: 2);
 
-        using var library = await IsoLibrary.OpenAsync(null, null, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
 
         var group = Assert.Single(library.GameGroups);
         Assert.Equal(7, group.Versions.Count);
@@ -658,29 +556,20 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_AutoLibraryExcludesZeroTitleIdWhileLegacyGodOnlyStillExportsIt()
+    public async Task OpenAsync_AutoLibraryExcludesZeroTitleId()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
         WriteIso(root, "zero-title.iso", 0, 0x20000001, 1, 1, 0x20);
         WriteIso(root, "valid.iso", 0x12345678, 0x20000002, 1, 1, 0x21);
 
-        using var automatic = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance, autoLibrary: true);
+        using var automatic = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance);
 
         Assert.DoesNotContain(automatic.Catalog, game => game.Source == "zero-title.iso");
         Assert.Contains(automatic.Excluded, item => item.Source == "zero-title.iso" &&
             item.Reason.Contains("nonzero title ID", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("valid.iso", Assert.Single(automatic.Catalog).Source);
-        Assert.Equal(512, automatic.SectorBytes);
-
-        using var legacy = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "legacy-cache"), NullLogger.Instance,
-            isoMetadataLayout: false, godOnly: true);
-
-        var zeroTitle = Assert.Single(legacy.Games, game => game.Source == "zero-title.iso");
-        Assert.Equal("00000000", zeroTitle.TitleId);
-        Assert.StartsWith("Content/0000000000000000/00000000/00007000/", zeroTitle.GodPackage);
     }
 
     [Fact]
@@ -691,21 +580,19 @@ public sealed class IsoLibraryTests
         var godRoot = Path.Combine(temp.Path, "imports");
         WriteIsoWithContent(isoRoot, "Content Install Disc.iso", "one", 0x11111111, "Bonus");
         string packagePath;
-        using (var generated = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-                   Path.Combine(temp.Path, "generate-cache"), NullLogger.Instance,
-                   isoMetadataLayout: false, godOnly: true))
+        using (var generated = await IsoLibrary.OpenAsync(null, isoRoot, null,
+                   Path.Combine(temp.Path, "generate-cache"), NullLogger.Instance))
         {
             packagePath = Assert.Single(generated.Games).GodPackage!;
             await CopyGodPackageAsync(generated.Root, packagePath, godRoot);
         }
 
-        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null, false,
-            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance, isoMetadataLayout: false,
-            godRoot: godRoot, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, isoRoot, null,
+            Path.Combine(temp.Path, "auto-cache"), NullLogger.Instance,
+            godRoot: godRoot);
 
         var canonical = Assert.Single(library.Catalog);
         Assert.Equal("god", canonical.Kind);
-        Assert.False(canonical.ContentOnly);
         Assert.Single(library.Duplicates);
         Assert.Single(library.GameGroups);
         Assert.Contains(canonical.Id, library.ResolveSelection([]));
@@ -724,8 +611,8 @@ public sealed class IsoLibraryTests
         WriteDiscSetIso(root, "b1.iso", 0x11111111, mediaIds[0], 1, 2, mediaIds, payload: 0xB1);
         WriteDiscSetIso(root, "b2.iso", 0x11111111, mediaIds[1], 2, 2, mediaIds, payload: 0xB2);
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true, sectorBytes: 4096);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var automatic = Assert.Single(library.Catalog, game => game.Source == "automatic.iso");
         var automaticPackage = Assert.Single(library.Games, game => game.Source == automatic.Source).GodPackage!;
@@ -766,8 +653,8 @@ public sealed class IsoLibraryTests
         WriteIso(root, "edition-a.iso", titleId, 0x10000001, 1, 1, 0xA1);
         WriteIso(root, "edition-b.iso", titleId, 0x10000002, 1, 1, 0xB2);
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var group = Assert.Single(library.GameGroups);
         Assert.Equal(2, group.Versions.Count);
@@ -795,8 +682,8 @@ public sealed class IsoLibraryTests
         WriteDiscSetIso(root, "ambiguous.iso", 0x11111111, 0x20000001, 1, 2,
             [0x20000001, 0x20000002], discSetSize: 0, payload: 0xB2);
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
         var versions = library.GameGroups.SelectMany(group => group.Versions).ToArray();
         var incomplete = Assert.Single(versions, version => version.Discs[0].Source == "incomplete.iso");
         var ambiguous = Assert.Single(versions, version => version.Discs[0].Source == "ambiguous.iso");
@@ -829,21 +716,18 @@ public sealed class IsoLibraryTests
         var iso = WriteIso(root, "cached.iso", 0x12345678, 0x55667788, 1, 1, 0x61);
         var cache = Path.Combine(temp.Path, "cache");
 
-        using (await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false, autoLibrary: true))
+        using (await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
         {
         }
         var firstCache = Assert.Single(Directory.GetFiles(cache, "*.hashes"));
 
-        using (await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false, autoLibrary: true))
+        using (await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
         {
         }
         Assert.Equal(firstCache, Assert.Single(Directory.GetFiles(cache, "*.hashes")));
 
         File.SetLastWriteTimeUtc(iso, FixedTime.AddMinutes(1));
-        using (await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false, autoLibrary: true))
+        using (await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
         {
         }
         var caches = Directory.GetFiles(cache, "*.hashes");
@@ -857,75 +741,81 @@ public sealed class IsoLibraryTests
     public async Task OpenAsync_MixedXboxLibrariesExposeOriginalAnd360GamesWithTheirOwnExecutables()
     {
         using var temp = new TemporaryDirectory();
-        WriteIso(temp.Path, "360.iso", 1, 2, 1, 1, 0x31, displayTitle: "Xbox 360 Game");
+        var xex = XexTitleFixtures.CreateExecutable(1, XexTitleFixtures.CreateXdbf((1, "Xbox 360 Game")),
+            mediaId: 2);
+        WriteIso(temp.Path, "360.iso", 1, 2, 1, 1, 0x31, executableOverride: xex);
         var xbe = CreateOriginalExecutable(0x56550022, "AvP: Extinction");
         WriteIso(temp.Path, "original.xiso.iso", 0, 0, 0, 0, 0x32,
             executableOverride: xbe, executableName: "default.xbe");
 
-        using var library = await IsoLibrary.OpenAsync(null, temp.Path, null, false,
+        using var library = await IsoLibrary.OpenAsync(null, temp.Path, null,
             Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         Assert.Empty(library.Excluded);
         Assert.Equal(2, library.Games.Count);
         var original = Assert.Single(library.Games, game => game.Source == "original.xiso.iso");
-        Assert.Equal("Games/Original/AvP_ Extinction [56550022]/default.xbe", original.LaunchPath);
-        Assert.Equal("56550022", original.TitleId);
-        var file = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(original.LaunchPath));
-        var actual = new byte[xbe.Length];
-        await file.ReadExactlyAsync(0, actual);
-        Assert.Equal(xbe, actual);
-        Assert.Contains(library.Games, game => game.LaunchPath == "Games/ISOs/Xbox 360 Game [00000001][00000002]/default.xex");
-        Assert.Equal(new byte[] { 0x32 }, await ReadPayload(library, "Original/AvP_ Extinction [56550022]"));
+        Assert.Equal("AvP: Extinction", original.Title);
+        Assert.True(original.IsOriginalXbox);
+        Assert.Equal("Content/0000000000000000/56550022/00005000/56550022", original.LaunchPath);
+        Assert.Equal(xbe, await ReadGodExecutableAsync(library.Root, original.LaunchPath, xbe.Length));
+        Assert.Equal((byte)0x32, await ReadGodPayloadAsync(library.Root, original.LaunchPath));
+        var xbox360 = Assert.Single(library.Games, game => game.Source == "360.iso");
+        Assert.Equal("Xbox 360 Game", xbox360.Title);
+        Assert.False(xbox360.IsOriginalXbox);
+        Assert.Equal("Content/0000000000000000/00000001/00007000/00000002", xbox360.LaunchPath);
+        Assert.Equal(xex, await ReadGodExecutableAsync(library.Root, xbox360.LaunchPath, xex.Length));
     }
 
     [Fact]
-    public async Task OpenAsync_OriginalCollisionsKeepBothIsoViewsAndOnlyFirstGodProjection()
+    public async Task OpenAsync_OriginalCollisionsKeepBothGodVariantsWithoutChoosingOne()
     {
         using var temp = new TemporaryDirectory();
         var xbe = CreateOriginalExecutable(0x12345678, "Original");
         WriteIso(temp.Path, "a.iso", 0, 0, 0, 0, 0x41, executableOverride: xbe, executableName: "default.xbe");
         WriteIso(temp.Path, "b.iso", 0, 0, 0, 0, 0x42, executableOverride: xbe, executableName: "default.xbe");
-        using var library = await OpenRoot(temp.Path, Path.Combine(temp.Path, "cache"), god: true);
+        using var library = await OpenRoot(temp.Path, Path.Combine(temp.Path, "cache"));
 
         Assert.Empty(library.Excluded);
         Assert.Equal(2, library.Games.Count);
-        Assert.Equal("Games/Original/Original [12345678] (1)/default.xbe", library.Games[0].LaunchPath);
-        Assert.Equal("Games/Original/Original [12345678] (2)/default.xbe", library.Games[1].LaunchPath);
         const string expectedGodPath = "Content/0000000000000000/12345678/00005000/12345678";
-        Assert.Equal(expectedGodPath, library.Games[0].GodPackage);
-        Assert.Null(library.Games[1].GodPackage);
-        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(expectedGodPath));
-        Assert.Equal(new byte[] { 0x41 }, await ReadPayload(library, "Original/Original [12345678] (1)"));
-        Assert.Equal(new byte[] { 0x42 }, await ReadPayload(library, "Original/Original [12345678] (2)"));
-        Assert.Contains(library.Warnings, warning =>
-            warning.Reason.Contains("Duplicate GOD package path", StringComparison.Ordinal));
-        Assert.DoesNotContain(library.Warnings, warning =>
-            warning.Reason.Contains("GOD projection is not supported", StringComparison.Ordinal));
+        Assert.All(library.Games, game =>
+        {
+            Assert.Equal(expectedGodPath, game.LaunchPath);
+            Assert.Equal(expectedGodPath, game.GodPackage);
+        });
+        Assert.Empty(library.Duplicates);
+        Assert.Empty(library.Volume.Games);
+        Assert.Null(library.Root.Find(expectedGodPath));
+        var first = Assert.Single(library.Catalog, game => game.Source == "a.iso");
+        var second = Assert.Single(library.Catalog, game => game.Source == "b.iso");
+        Assert.Equal((byte)0x41, await ReadGodPayloadAsync(library.ProjectSelection([first.Id]), expectedGodPath));
+        Assert.Equal((byte)0x42, await ReadGodPayloadAsync(library.ProjectSelection([second.Id]), expectedGodPath));
+        Assert.Throws<ArgumentException>(() => library.ProjectSelection([first.Id, second.Id]));
     }
 
     [Fact]
-    public async Task OpenAsync_GodOnlyOriginalCollisionExcludesDuplicateInsteadOfKeepingIsoOnlyGame()
+    public async Task OpenAsync_ProjectsOnlyTheCanonicalCopyOfAnIdenticalOriginalXboxIso()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
         var xbe = CreateOriginalExecutable(0x12345678, "Original");
         WriteIso(root, "a.iso", 0, 0, 0, 0, 0x41, executableOverride: xbe, executableName: "default.xbe");
-        WriteIso(root, "b.iso", 0, 0, 0, 0, 0x42, executableOverride: xbe, executableName: "default.xbe");
-        var logger = new RecordingLogger();
+        WriteIso(root, "b.iso", 0, 0, 0, 0, 0x41, executableOverride: xbe, executableName: "default.xbe");
 
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), logger, isoMetadataLayout: false, godOnly: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
-        var game = Assert.Single(library.Games);
+        Assert.Equal(2, library.Games.Count);
+        var game = Assert.Single(library.Volume.Games);
         Assert.Equal("a.iso", game.Source);
         Assert.Equal("Content/0000000000000000/12345678/00005000/12345678", game.LaunchPath);
         Assert.Equal(game.LaunchPath, game.GodPackage);
-        Assert.DoesNotContain(library.Games, candidate => candidate.GodPackage is null);
-        Assert.Contains(library.Excluded, item => item.Source == "b.iso" &&
-            item.Reason.Contains("Duplicate GOD package path", StringComparison.Ordinal));
-        Assert.Contains(logger.Warnings, warning => warning.Contains("b.iso", StringComparison.Ordinal) &&
-            warning.Contains("Duplicate GOD package path", StringComparison.Ordinal));
-        Assert.Null(library.Root.Find("Games"));
+        Assert.Empty(library.Excluded);
+        var duplicate = Assert.Single(library.Duplicates);
+        Assert.Equal("b.iso", duplicate.Source);
+        Assert.Equal(game.Source, duplicate.CanonicalSource);
+        Assert.Equal("a.iso", Assert.Single(library.Catalog).Source);
+        Assert.Equal((byte)0x41, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
     }
 
     [Fact]
@@ -949,14 +839,16 @@ public sealed class IsoLibraryTests
     public async Task OpenAsync_SingleOriginalWithEmptyTitleUsesFilenameAndReportsWarning()
     {
         using var temp = new TemporaryDirectory();
-        var xbe = CreateOriginalExecutable(0, "");
+        var xbe = CreateOriginalExecutable(0x12345678, "");
         var iso = WriteIso(temp.Path, "fallback.iso", 0, 0, 0, 0, 0x31,
             executableOverride: xbe, executableName: "default.xbe");
 
-        using var library = await IsoLibrary.OpenAsync(iso, null, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false);
+        using var library = await IsoLibrary.OpenAsync(iso, null, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
-        Assert.Equal("Games/Original/fallback/default.xbe", Assert.Single(library.Games).LaunchPath);
+        var game = Assert.Single(library.Games);
+        Assert.Equal("fallback", game.Title);
+        Assert.Equal("fallback", await ReadGodTitleAsync(library.Root, game.LaunchPath));
         Assert.Contains(library.Warnings, warning => warning.Reason.Contains("XBE certificate has no title", StringComparison.Ordinal));
         Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(library.Games[0].LaunchPath));
     }
@@ -971,12 +863,12 @@ public sealed class IsoLibraryTests
             executableOverride: xbe, executableName: "default.xbe");
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            IsoLibrary.OpenAsync(iso, null, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance));
+            IsoLibrary.OpenAsync(iso, null, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance));
         Assert.Contains("certificate is truncated", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task OpenAsync_RecursiveLibraryPreservesPathsDiscsAndIndependentReadsWithoutGod()
+    public async Task OpenAsync_RecursiveLibraryPreservesSourcePathsDiscMetadataAndIndependentGodReads()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
@@ -984,31 +876,27 @@ public sealed class IsoLibraryTests
         WriteIso(root, "first/disc2.ISO", 0x11111111, 0xAAAA0002, 2, 2, 0x32);
         WriteIso(root, "second/disc.iso", 0x22222222, 0xBBBB0001, 1, 1, 0x33);
         File.WriteAllText(Path.Combine(root, "not-an-iso.txt"), "not an ISO");
-        var cache = Path.Combine(temp.Path, "unused-cache");
+        var cache = Path.Combine(temp.Path, "cache");
 
         using var library = await OpenRoot(root, cache);
 
-        Assert.False(library.IsSingleIso);
         Assert.Empty(library.Excluded);
         Assert.Equal(3, library.Games.Count);
         var first = Assert.Single(library.Games, game => game.Source == "first/disc.iso");
         var secondDisc = Assert.Single(library.Games, game => game.Source == "first/disc2.ISO");
         var other = Assert.Single(library.Games, game => game.Source == "second/disc.iso");
-        Assert.Equal("Games/first/disc/default.xex", first.LaunchPath);
-        Assert.Equal("Games/first/disc2/default.xex", secondDisc.LaunchPath);
-        Assert.Equal("Games/second/disc/default.xex", other.LaunchPath);
+        Assert.Equal("Content/0000000000000000/11111111/00007000/AAAA0001", first.LaunchPath);
+        Assert.Equal("Content/0000000000000000/11111111/00007000/AAAA0002", secondDisc.LaunchPath);
+        Assert.Equal("Content/0000000000000000/22222222/00007000/BBBB0001", other.LaunchPath);
         Assert.Equal("11111111", first.TitleId);
         Assert.Equal("AAAA0001", first.MediaId);
         Assert.Equal((byte)1, first.DiscNumber);
         Assert.Equal((byte)2, first.DiscCount);
         Assert.Equal((byte)2, secondDisc.DiscNumber);
-        Assert.Null(first.GodPackage);
-        Assert.Null(library.Root.Find("Content"));
-        Assert.False(Directory.Exists(cache));
-        Assert.Equal(new byte[] { 0x31 }, await ReadPayload(library, "first/disc"));
-        Assert.Equal(new byte[] { 0x32 }, await ReadPayload(library, "first/disc2"));
-        Assert.Equal(new byte[] { 0x33 }, await ReadPayload(library, "second/disc"));
-        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(first.LaunchPath));
+        Assert.Equal(new byte[] { 0x31, 0x32, 0x33 }, await Task.WhenAll(
+            ReadGodPayloadAsync(library.Root, first.LaunchPath),
+            ReadGodPayloadAsync(library.Root, secondDisc.LaunchPath),
+            ReadGodPayloadAsync(library.Root, other.LaunchPath)));
     }
 
     [Fact]
@@ -1024,8 +912,9 @@ public sealed class IsoLibraryTests
 
         using var library = await OpenRoot(root, Path.Combine(temp.Path, "cache"), logger: logger);
 
-        Assert.Equal("good.iso", Assert.Single(library.Games).Source);
-        Assert.Equal(new byte[] { 0x45 }, await ReadPayload(library, "good"));
+        var good = Assert.Single(library.Volume.Games);
+        Assert.Equal("good.iso", good.Source);
+        Assert.Equal((byte)0x45, await ReadGodPayloadAsync(library.Root, good.LaunchPath));
         Assert.Equal(2, library.Excluded.Count);
         foreach (var path in new[] { "bad/broken.iso", "bad/no-xex.iso" })
         {
@@ -1057,87 +946,78 @@ public sealed class IsoLibraryTests
         Assert.Contains(missing, missingError.Message, StringComparison.OrdinalIgnoreCase);
         await Assert.ThrowsAsync<DirectoryNotFoundException>(() => OpenRoot(Path.Combine(invalid, "bad.iso"), cache));
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            IsoLibrary.OpenAsync(Path.Combine(invalid, "bad.iso"), null, null, false, cache, NullLogger.Instance,
-                isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(Path.Combine(invalid, "bad.iso"), null, null, cache, NullLogger.Instance));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(null, null, null, false, cache, NullLogger.Instance, isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(good, Path.GetDirectoryName(good), null, false, cache, NullLogger.Instance,
-                isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(good, Path.GetDirectoryName(good), null, cache, NullLogger.Instance));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(null, Path.GetDirectoryName(good), "Ambiguous", false, cache, NullLogger.Instance,
-                isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(null, Path.GetDirectoryName(good), "Ambiguous", cache, NullLogger.Instance));
     }
 
     [Fact]
-    public async Task OpenAsync_DefaultMetadataLayoutUsesDisplayTitleAndPreservesIsoPayloadWithoutGodCache()
+    public async Task OpenAsync_UsesEmbeddedDisplayTitleAndPreservesIsoPayloadInGeneratedGod()
     {
         using var temp = new TemporaryDirectory();
         const uint titleId = 0x10203040;
         const uint mediaId = 0xA0B0C0D0;
         var isoPath = WriteIso(temp.Path, "original-name.iso", titleId, mediaId, 1, 2, 0x5A,
             displayTitle: "Actual display title");
-        var cache = Path.Combine(temp.Path, "unused-cache");
+        var cache = Path.Combine(temp.Path, "cache");
 
         using var library = await IsoLibrary.OpenAsync(
-            isoPath, null, null, false, cache, NullLogger.Instance);
+            isoPath, null, null, cache, NullLogger.Instance);
 
         var game = Assert.Single(library.Games);
         Assert.Equal("Actual display title", game.Title);
-        Assert.Equal("Games/ISOs/Actual display title [10203040][Disc 1 of 2][A0B0C0D0]/default.xex", game.LaunchPath);
+        Assert.Equal("Content/0000000000000000/10203040/00007000/A0B0C0D0", game.LaunchPath);
+        Assert.Equal(game.Title, await ReadGodTitleAsync(library.Root, game.LaunchPath));
         Assert.Equal((byte)2, game.DiscCount);
         Assert.Empty(library.Excluded);
         Assert.Empty(library.Warnings);
-        Assert.Null(game.GodPackage);
-        Assert.Null(library.Root.Find("Content"));
-        Assert.False(Directory.Exists(cache));
-        Assert.Equal(new byte[] { 0x5A }, await ReadPayloadAt(library, game.LaunchPath));
-        Assert.Equal(new byte[] { 0x5A }, await ReadPayload(library, "ISOs/Actual display title [10203040][Disc 1 of 2][A0B0C0D0]"));
+        Assert.Equal(game.LaunchPath, game.GodPackage);
+        Assert.Equal((byte)0x5A, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
     }
 
     [Fact]
-    public async Task OpenAsync_SingleIsoTitleOverrideUsesMetadataLayoutAndManualTitle()
+    public async Task OpenAsync_SingleIsoTitleOverrideUpdatesCatalogAndGodHeader()
     {
         using var temp = new TemporaryDirectory();
         var iso = WriteIso(temp.Path, "disc.iso", 0x12345678, 0xABCDEF01, 1, 1, 0x5A,
             displayTitle: "Embedded title");
 
         using var library = await IsoLibrary.OpenAsync(
-            iso, null, "Manual title", false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+            iso, null, "Manual title", Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var game = Assert.Single(library.Games);
-        Assert.True(library.IsSingleIso);
         Assert.Equal("Manual title", game.Title);
-        Assert.Equal("Games/ISOs/Manual title [12345678][ABCDEF01]/default.xex", game.LaunchPath);
-        Assert.Equal(new byte[] { 0x5A }, await ReadPayloadAt(library, game.LaunchPath));
+        Assert.Equal("Content/0000000000000000/12345678/00007000/ABCDEF01", game.LaunchPath);
+        Assert.Equal("Manual title", await ReadGodTitleAsync(library.Root, game.LaunchPath));
+        Assert.Equal((byte)0x5A, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
         Assert.Empty(library.Warnings);
     }
 
     [Fact]
-    public async Task OpenAsync_EncryptedLzxTitleDrivesLayoutWithoutChangingExecutableBytes()
+    public async Task OpenAsync_EncryptedLzxTitleIsInGodHeaderWithoutChangingExecutableBytes()
     {
         using var temp = new TemporaryDirectory();
         const string title = "Synthetic café 世界";
         var executable = XexTitleFixtures.CreateProtectedExecutable(title, compression: 2);
         var iso = WriteIso(temp.Path, "unrelated-filename.iso", XexTitleFixtures.DefaultTitleId,
             XexTitleFixtures.DefaultMediaId, 2, 3, 0x83, executableOverride: executable);
-        var cache = Path.Combine(temp.Path, "unused-cache");
+        var cache = Path.Combine(temp.Path, "cache");
 
         using var library = await IsoLibrary.OpenAsync(
-            iso, null, null, false, cache, NullLogger.Instance);
+            iso, null, null, cache, NullLogger.Instance);
 
         var game = Assert.Single(library.Games);
         Assert.Equal(title, game.Title);
-        Assert.Equal("Games/ISOs/Synthetic café 世界 [A1B2C3D4][Disc 2 of 3][11223344]/default.xex",
-            game.LaunchPath);
-        Assert.Equal(new byte[] { 0x83 }, await ReadPayloadAt(library, game.LaunchPath));
-        var file = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(game.LaunchPath));
-        var exported = new byte[checked((int)file.Length)];
-        await file.ReadExactlyAsync(0, exported);
-        Assert.Equal(executable, exported);
+        Assert.Equal("Content/0000000000000000/A1B2C3D4/00007000/11223344", game.LaunchPath);
+        Assert.Equal(title, await ReadGodTitleAsync(library.Root, game.LaunchPath));
+        Assert.Equal((byte)0x83, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
+        Assert.Equal(executable, await ReadGodExecutableAsync(library.Root, game.LaunchPath, executable.Length));
         Assert.Empty(library.Warnings);
         Assert.Empty(library.Excluded);
-        Assert.False(Directory.Exists(cache));
     }
 
     [Fact]
@@ -1148,11 +1028,11 @@ public sealed class IsoLibraryTests
         var logger = new RecordingLogger();
 
         using var library = await IsoLibrary.OpenAsync(
-            isoPath, null, null, false, Path.Combine(temp.Path, "cache"), logger);
+            isoPath, null, null, Path.Combine(temp.Path, "cache"), logger);
 
         var game = Assert.Single(library.Games);
         Assert.Equal("filename fallback", game.Title);
-        Assert.Equal("Games/ISOs/filename fallback [00000001][00000002]/default.xex", game.LaunchPath);
+        Assert.Equal("filename fallback", await ReadGodTitleAsync(library.Root, game.LaunchPath));
         var warning = Assert.Single(library.Warnings);
         Assert.Equal("filename fallback.iso", warning.Source);
         Assert.Contains("filename", warning.Reason, StringComparison.OrdinalIgnoreCase);
@@ -1160,62 +1040,46 @@ public sealed class IsoLibraryTests
         Assert.Empty(library.Excluded);
     }
 
-    [Fact]
-    public async Task OpenAsync_SanitizesInvalidFatCharactersInDisplayTitle()
+    [Theory]
+    [InlineData("A/B:C*D?E\"F<G>H|I\nZ", "A/B:C*D?E\"F<G>H|I\nZ")]
+    [InlineData(" . ", ".")]
+    public async Task OpenAsync_KeepsDisplayTextSeparateFromFatPath(string displayTitle, string expectedTitle)
     {
         using var temp = new TemporaryDirectory();
-        const string title = "A/B:C*D?E\"F<G>H|I\nZ";
         var iso = WriteIso(temp.Path, "sanitize.iso", 0x01020304, 0x05060708, 1, 1, 0x5C,
-            displayTitle: title);
+            displayTitle: displayTitle);
 
         using var library = await IsoLibrary.OpenAsync(
-            iso, null, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+            iso, null, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var game = Assert.Single(library.Games);
-        Assert.Equal(title, game.Title);
-        Assert.Equal("Games/ISOs/A_B_C_D_E_F_G_H_I_Z [01020304][05060708]/default.xex", game.LaunchPath);
-        Assert.Contains(library.Warnings, warning => warning.Source == "sanitize.iso" &&
-            warning.Reason.Contains("normalized", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(expectedTitle, game.Title);
+        Assert.Equal(expectedTitle, await ReadGodTitleAsync(library.Root, game.LaunchPath));
+        Assert.Equal("Content/0000000000000000/01020304/00007000/05060708", game.LaunchPath);
+        Assert.Empty(library.Warnings);
     }
 
     [Fact]
-    public async Task OpenAsync_UsesUntitledWhenSanitizedDisplayTitleIsEmpty()
+    public async Task OpenAsync_TruncatesGodTitleAtRuneBoundaryAndAllowsExactly63Utf16Units()
     {
         using var temp = new TemporaryDirectory();
-        var iso = WriteIso(temp.Path, "empty-title.iso", 0x01020304, 0x05060709, 1, 1, 0x5C,
-            displayTitle: " . ");
+        var longTitle = new string('A', 62) + "😀";
+        var exactTitle = new string('B', 61) + "😀";
+        WriteIso(temp.Path, "one.iso", 1, 11, 1, 1, 0x5D, displayTitle: longTitle);
+        WriteIso(temp.Path, "two.iso", 2, 12, 1, 1, 0x5E, displayTitle: exactTitle);
 
         using var library = await IsoLibrary.OpenAsync(
-            iso, null, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
-
-        Assert.Equal(".", Assert.Single(library.Games).Title);
-        Assert.Equal("Games/ISOs/Untitled [01020304][05060709]/default.xex",
-            Assert.Single(library.Games).LaunchPath);
-    }
-
-    [Fact]
-    public async Task OpenAsync_TruncatesDisplayTitleAtRuneBoundaryAndAllowsExactly160Utf16Units()
-    {
-        using var temp = new TemporaryDirectory();
-        WriteIso(temp.Path, "one.iso", 1, 11, 1, 1, 0x5D,
-            displayTitle: new string('A', 159) + "😀");
-        WriteIso(temp.Path, "two.iso", 2, 12, 1, 1, 0x5E,
-            displayTitle: new string('B', 158) + "😀");
-
-        using var library = await IsoLibrary.OpenAsync(
-            null, temp.Path, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+            null, temp.Path, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var first = Assert.Single(library.Games, game => game.Source == "one.iso");
         var second = Assert.Single(library.Games, game => game.Source == "two.iso");
-        var firstComponent = first.LaunchPath["Games/ISOs/".Length..].Split(" [", 2)[0];
-        var secondComponent = second.LaunchPath["Games/ISOs/".Length..].Split(" [", 2)[0];
-        Assert.Equal(159, firstComponent.Length);
-        Assert.Equal(new string('A', 159), firstComponent);
-        Assert.Equal(160, secondComponent.Length);
-        Assert.Equal(new string('B', 158) + "😀", secondComponent);
-        Assert.False(char.IsHighSurrogate(firstComponent[^1]));
-        Assert.True(char.IsHighSurrogate(secondComponent[^2]));
-        Assert.True(char.IsLowSurrogate(secondComponent[^1]));
+        Assert.Equal(longTitle, first.Title);
+        Assert.Equal(exactTitle, second.Title);
+        Assert.Equal(new string('A', 62), await ReadGodTitleAsync(library.Root, first.LaunchPath));
+        Assert.Equal(exactTitle, await ReadGodTitleAsync(library.Root, second.LaunchPath));
+        var warning = Assert.Single(library.Warnings);
+        Assert.Equal("one.iso", warning.Source);
+        Assert.Contains("GOD header display title truncated", warning.Reason);
     }
 
     [Fact]
@@ -1226,14 +1090,17 @@ public sealed class IsoLibraryTests
         WriteIso(temp.Path, "long-title.iso", 0x12345678, 0x55667788, 0, 0, 0x5F,
             displayTitle: title);
 
-        using var library = await IsoLibrary.OpenAsync(null, temp.Path, null, true,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: true,
-            selectionOnly: true);
+        using var library = await IsoLibrary.OpenAsync(null, temp.Path, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var game = Assert.Single(library.Catalog);
         Assert.Equal(title, game.Title);
         Assert.Equal((byte)0, game.DiscNumber);
         Assert.Equal((byte)0, game.DiscCount);
+        var header = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(Assert.Single(library.Games).LaunchPath));
+        var discMetadata = new byte[2];
+        await header.ReadExactlyAsync(0x366, discMetadata);
+        Assert.Equal(new byte[] { 0, 0 }, discMetadata);
         Assert.Contains(library.Warnings, warning => warning.Source == "long-title.iso" &&
             warning.Reason == "Disc number and count are unspecified (0/0); preserving the original metadata in the GOD header.");
         Assert.Contains(library.Warnings, warning => warning.Source == "long-title.iso" &&
@@ -1241,7 +1108,7 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_DiscAndMediaIdentitySeparateDefaultLayoutPaths()
+    public async Task OpenAsync_SameMediaDiscsConflictButRetainTheirOwnDiscMetadataAndPayload()
     {
         using var temp = new TemporaryDirectory();
         WriteIso(temp.Path, "disc-one.iso", 7, 9, 1, 2, 0x61, displayTitle: "Multi Disc");
@@ -1249,43 +1116,81 @@ public sealed class IsoLibraryTests
         WriteIso(temp.Path, "other-media.iso", 7, 10, 1, 1, 0x63, displayTitle: "Multi Disc");
 
         using var library = await IsoLibrary.OpenAsync(
-            null, temp.Path, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+            null, temp.Path, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         Assert.Equal(3, library.Games.Count);
-        Assert.Equal(3, library.Games.Select(game => game.LaunchPath).Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.Contains(library.Games, game => game.LaunchPath.EndsWith("Multi Disc [00000007][Disc 1 of 2][00000009]/default.xex", StringComparison.Ordinal));
-        Assert.Contains(library.Games, game => game.LaunchPath.EndsWith("Multi Disc [00000007][Disc 2 of 2][00000009]/default.xex", StringComparison.Ordinal));
-        Assert.Contains(library.Games, game => game.LaunchPath.EndsWith("Multi Disc [00000007][0000000A]/default.xex", StringComparison.Ordinal));
-        Assert.Equal(new byte[] { 0x61 }, await ReadPayloadAt(library, Assert.Single(library.Games, game => game.Source == "disc-one.iso").LaunchPath));
-        Assert.Equal(new byte[] { 0x62 }, await ReadPayloadAt(library, Assert.Single(library.Games, game => game.Source == "disc-two.iso").LaunchPath));
-        Assert.Equal(new byte[] { 0x63 }, await ReadPayloadAt(library, Assert.Single(library.Games, game => game.Source == "other-media.iso").LaunchPath));
+        const string sharedPath = "Content/0000000000000000/00000007/00007000/00000009";
+        var automatic = Assert.Single(library.Volume.Games);
+        Assert.Equal("other-media.iso", automatic.Source);
+        Assert.Equal("Content/0000000000000000/00000007/00007000/0000000A", automatic.LaunchPath);
+        Assert.Equal((byte)0x63, await ReadGodPayloadAsync(library.Root, automatic.LaunchPath));
+        Assert.Null(library.Root.Find(sharedPath));
+
+        var first = Assert.Single(library.Catalog, game => game.Source == "disc-one.iso");
+        var second = Assert.Single(library.Catalog, game => game.Source == "disc-two.iso");
+        Assert.Throws<ArgumentException>(() => library.ProjectSelection([first.Id, second.Id]));
+        foreach (var (disc, number, payload) in new[] { (first, (byte)1, (byte)0x61), (second, (byte)2, (byte)0x62) })
+        {
+            var selected = library.ProjectSelection([disc.Id]);
+            var header = Assert.IsAssignableFrom<VirtualFile>(selected.Find(sharedPath));
+            var metadata = new byte[2];
+            await header.ReadExactlyAsync(0x366, metadata);
+            Assert.Equal(new byte[] { number, 2 }, metadata);
+            Assert.Equal(payload, await ReadGodPayloadAsync(selected, sharedPath));
+        }
     }
 
     [Theory]
-    [InlineData(0u, 0u, (byte)1, (byte)1, "Optional")]
-    [InlineData(1u, 0u, (byte)1, (byte)1, "Optional [00000001]")]
-    [InlineData(0u, 2u, (byte)1, (byte)1, "Optional [00000002]")]
-    [InlineData(0u, 0u, (byte)2, (byte)3, "Optional [Disc 2 of 3]")]
-    [InlineData(1u, 2u, (byte)0, (byte)0, "Optional [00000001][00000002]")]
-    [InlineData(1u, 2u, (byte)1, (byte)0, "Optional [00000001][00000002]")]
-    [InlineData(1u, 2u, (byte)0, (byte)2, "Optional [00000001][00000002]")]
-    public async Task OpenAsync_MetadataSuffixOmitsUnavailableGroupsAndEmptyBrackets(uint titleId, uint mediaId,
-        byte discNumber, byte discCount, string folder)
+    [InlineData(0u, (byte)1, (byte)1)]
+    [InlineData(2u, (byte)0, (byte)0)]
+    public async Task OpenAsync_AcceptsZeroMediaIdOrUnspecifiedDiscPair(uint mediaId, byte discNumber, byte discCount)
     {
         using var temp = new TemporaryDirectory();
-        var iso = WriteIso(temp.Path, "unrelated.iso", titleId, mediaId, discNumber, discCount, 0x64,
+        var iso = WriteIso(temp.Path, "unrelated.iso", 1, mediaId, discNumber, discCount, 0x64,
             displayTitle: "Optional");
 
         using var library = await IsoLibrary.OpenAsync(
-            iso, null, null, false, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
+            iso, null, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var game = Assert.Single(library.Games);
-        Assert.Equal($"Games/ISOs/{folder}/default.xex", game.LaunchPath);
-        Assert.Equal(new byte[] { 0x64 }, await ReadPayloadAt(library, game.LaunchPath));
+        Assert.Equal($"Content/0000000000000000/00000001/00007000/{mediaId:X8}", game.LaunchPath);
+        var selectable = Assert.Single(library.Catalog);
+        Assert.Equal(mediaId == 0 ? null : "00000002", selectable.MediaId);
+        Assert.Equal(discNumber, selectable.DiscNumber);
+        Assert.Equal(discCount, selectable.DiscCount);
+        Assert.Equal((byte)0x64, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
+    }
+
+    [Theory]
+    [InlineData(0u, (byte)1, (byte)1)]
+    [InlineData(2u, (byte)1, (byte)1)]
+    [InlineData(0u, (byte)2, (byte)3)]
+    public async Task OpenAsync_SingleIsoRejectsMissingTitleId(uint mediaId, byte discNumber, byte discCount)
+    {
+        using var temp = new TemporaryDirectory();
+        var iso = WriteIso(temp.Path, "zero-title.iso", 0, mediaId, discNumber, discCount, 0x64,
+            displayTitle: "Optional");
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            IsoLibrary.OpenAsync(iso, null, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance));
+        Assert.Contains("nonzero title ID", error.Message);
+    }
+
+    [Theory]
+    [InlineData((byte)1, (byte)0)]
+    [InlineData((byte)0, (byte)2)]
+    public async Task OpenAsync_SingleIsoRejectsPartiallySpecifiedDiscPair(byte discNumber, byte discCount)
+    {
+        using var temp = new TemporaryDirectory();
+        var iso = WriteIso(temp.Path, "bad-disc.iso", 1, 2, discNumber, discCount, 0x64);
+
+        var error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            IsoLibrary.OpenAsync(iso, null, null, Path.Combine(temp.Path, "cache"), NullLogger.Instance));
+        Assert.Equal("discNumber", error.ParamName);
     }
 
     [Fact]
-    public async Task OpenAsync_DuplicateAndSanitizedCaseCollisionFoldersKeepIndependentGamesWithStablePaths()
+    public async Task OpenAsync_SameGodPathVariantsPreserveDisplayTitlesPayloadsAndStablePaths()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
@@ -1296,97 +1201,92 @@ public sealed class IsoLibraryTests
         WriteIso(root, "04-question.iso", 2, 22, 1, 1, 0x74, displayTitle: "A?B");
         WriteIso(root, "05-lower.iso", 3, 33, 1, 1, 0x75, displayTitle: "same");
         WriteIso(root, "06-upper.iso", 3, 33, 1, 1, 0x76, displayTitle: "SAME");
-        var logger = new RecordingLogger();
         var cache = Path.Combine(temp.Path, "cache");
-
-        Dictionary<string, string> paths;
-        using (var library = await IsoLibrary.OpenAsync(null, root, null, false, cache, logger))
+        var expected = new[]
         {
-            Assert.Equal(7, library.Games.Count);
+            ("01-exact.iso", "Exact", "00000001/00007000/0000000B", (byte)0x71),
+            ("02-exact.iso", "Exact", "00000001/00007000/0000000B", (byte)0x72),
+            ("07-exact.iso", "Exact", "00000001/00007000/0000000B", (byte)0x77),
+            ("03-slash.iso", "A/B", "00000002/00007000/00000016", (byte)0x73),
+            ("04-question.iso", "A?B", "00000002/00007000/00000016", (byte)0x74),
+            ("05-lower.iso", "same", "00000003/00007000/00000021", (byte)0x75),
+            ("06-upper.iso", "SAME", "00000003/00007000/00000021", (byte)0x76)
+        };
+
+        string snapshot;
+        using (var library = await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
+        {
             Assert.Empty(library.Excluded);
-            Assert.Equal(4, library.Warnings.Count(warning => warning.Reason.Contains(
-                "Duplicate ISO metadata folder", StringComparison.Ordinal)));
-            Assert.Equal(4, logger.Warnings.Count(message =>
-                message.Contains("Duplicate ISO metadata folder", StringComparison.Ordinal)));
-            Assert.Equal(library.Games.Count, library.Games.Select(game => game.LaunchPath)
-                .Distinct(StringComparer.OrdinalIgnoreCase).Count());
-            var firstExact = Assert.Single(library.Games, game => game.Source == "01-exact.iso");
-            var secondExact = Assert.Single(library.Games, game => game.Source == "02-exact.iso");
-            var thirdExact = Assert.Single(library.Games, game => game.Source == "07-exact.iso");
-            Assert.Equal("Games/ISOs/Exact [00000001][0000000B] (1)/default.xex", firstExact.LaunchPath);
-            Assert.Equal("Games/ISOs/Exact [00000001][0000000B] (2)/default.xex", secondExact.LaunchPath);
-            Assert.Equal("Games/ISOs/Exact [00000001][0000000B] (3)/default.xex", thirdExact.LaunchPath);
-            Assert.DoesNotContain('[', firstExact.LaunchPath["Games/ISOs/Exact [00000001][0000000B]".Length..]);
-            Assert.DoesNotContain('[', secondExact.LaunchPath["Games/ISOs/Exact [00000001][0000000B]".Length..]);
-            Assert.DoesNotContain('[', thirdExact.LaunchPath["Games/ISOs/Exact [00000001][0000000B]".Length..]);
-            foreach (var game in library.Games)
-                Assert.Equal(new byte[] { PayloadFor(game.Source) }, await ReadPayloadAt(library, game.LaunchPath));
-            paths = library.Games.ToDictionary(game => game.Source, game => game.LaunchPath, StringComparer.Ordinal);
+            Assert.Empty(library.Duplicates);
+            Assert.Equal(expected.Length, library.Catalog.Count);
+            Assert.Empty(library.ResolveSelection([]));
+            Assert.Null(library.Root.Find("Content"));
+            foreach (var (source, title, relativePath, payload) in expected)
+            {
+                var game = Assert.Single(library.Catalog, candidate => candidate.Source == source);
+                var projected = library.ProjectSelection([game.Id]);
+                var package = $"Content/0000000000000000/{relativePath}";
+                Assert.Equal(title, game.Title);
+                Assert.Equal(title, await ReadGodTitleAsync(projected, package));
+                Assert.Equal(payload, await ReadGodPayloadAsync(projected, package));
+            }
+            snapshot = library.Snapshot;
         }
 
-        using var repeated = await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance);
-        Assert.Equal(paths, repeated.Games.ToDictionary(game => game.Source, game => game.LaunchPath, StringComparer.Ordinal));
+        using var repeated = await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance);
+        Assert.Equal(snapshot, repeated.Snapshot);
+        foreach (var (source, _, relativePath, _) in expected)
+            Assert.Equal($"Content/0000000000000000/{relativePath}",
+                Assert.Single(repeated.Games, game => game.Source == source).LaunchPath);
     }
 
     [Fact]
-    public async Task OpenAsync_MetadataOptionChangesSnapshotAndLayoutIsStable()
+    public async Task OpenAsync_MetadataSnapshotAndLayoutAreStable()
     {
         using var temp = new TemporaryDirectory();
-        var legacyRelativePath = "ISOs/Snapshot Title [11112222][33334444]";
+        var relativePath = "ISOs/Snapshot Title [11112222][33334444]";
         var root = Path.Combine(temp.Path, "library-root");
-        WriteIso(root, legacyRelativePath + ".iso", 0x11112222, 0x33334444, 1, 1, 0x77,
+        WriteIso(root, relativePath + ".iso", 0x11112222, 0x33334444, 1, 1, 0x77,
             displayTitle: "Snapshot Title");
         var cache = Path.Combine(temp.Path, "cache");
 
         string metadataSnapshot;
         string metadataPath;
-        using (var metadata = await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance))
+        using (var metadata = await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
         {
             metadataSnapshot = metadata.Snapshot;
             metadataPath = Assert.Single(metadata.Games).LaunchPath;
         }
-        string legacySnapshot;
-        using (var legacy = await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false))
-        {
-            legacySnapshot = legacy.Snapshot;
-            Assert.Equal(metadataPath, Assert.Single(legacy.Games).LaunchPath);
-        }
-        using var repeated = await IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance);
-
-        Assert.NotEqual(metadataSnapshot, legacySnapshot);
+        using var repeated = await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance);
         Assert.Equal(metadataPath, Assert.Single(repeated.Games).LaunchPath);
         Assert.Equal(metadataSnapshot, repeated.Snapshot);
     }
 
     [Fact]
-    public async Task OpenAsync_DuplicateGodPackageKeepsBothIsoViewsAndCleansDuplicateCache()
+    public async Task OpenAsync_ConflictingGodVariantsKeepBothFingerprintCaches()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
         WriteIso(root, "a.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x81, displayTitle: "Same GOD identity");
         WriteIso(root, "b.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x82, displayTitle: "Same GOD identity");
         var cache = Path.Combine(temp.Path, "cache");
-        var logger = new RecordingLogger();
 
-        using (var library = await IsoLibrary.OpenAsync(null, root, null, true, cache, logger))
+        string[] caches;
+        using (var library = await IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance))
         {
             Assert.Equal(2, library.Games.Count);
             Assert.Empty(library.Excluded);
-            Assert.Single(library.Games, game => game.GodPackage is not null);
-            Assert.Single(library.Games, game => game.GodPackage is null);
-            Assert.Single(Directory.GetFiles(cache, "*.hashes"));
-            Assert.Single(library.Warnings, warning => warning.Reason.Contains(
-                "Duplicate GOD package path", StringComparison.Ordinal));
-            Assert.Contains(logger.Warnings, message => message.Contains(
-                "Duplicate GOD package path", StringComparison.Ordinal));
-            Assert.Equal(new byte[] { 0x81 }, await ReadPayloadAt(library,
-                Assert.Single(library.Games, game => game.Source == "a.iso").LaunchPath));
-            Assert.Equal(new byte[] { 0x82 }, await ReadPayloadAt(library,
-                Assert.Single(library.Games, game => game.Source == "b.iso").LaunchPath));
+            Assert.Empty(library.Volume.Games);
+            caches = Directory.GetFiles(cache, "*.hashes").Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal(2, caches.Length);
         }
 
-        Assert.Empty(Directory.GetFiles(cache, "*.hashes"));
+        using var reopened = await OpenRoot(root, cache);
+        Assert.Equal(caches, Directory.GetFiles(cache, "*.hashes").Order(StringComparer.Ordinal));
+        var first = Assert.Single(reopened.Catalog, game => game.Source == "a.iso");
+        var second = Assert.Single(reopened.Catalog, game => game.Source == "b.iso");
+        await AssertGodPayloadAsync(reopened.ProjectSelection([first.Id]), 0xAAAA0001, 0x81);
+        await AssertGodPayloadAsync(reopened.ProjectSelection([second.Id]), 0xAAAA0001, 0x82);
     }
 
     [Fact]
@@ -1396,32 +1296,32 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "isos");
         var iso = WriteIso(root, "original.iso", 1, 2, 1, 1, 0x56);
         var cache = Path.Combine(temp.Path, "cache");
-        using (var library = await IsoLibrary.OpenAsync(iso, null, null, false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false))
+        using (var library = await IsoLibrary.OpenAsync(iso, null, null, cache, NullLogger.Instance))
         {
-            Assert.True(library.IsSingleIso);
-            Assert.Equal("Games/original/default.xex", Assert.Single(library.Games).LaunchPath);
-            Assert.Equal(new byte[] { 0x56 }, await ReadPayload(library, "original"));
+            var game = Assert.Single(library.Volume.Games);
+            Assert.Equal("original", game.Title);
+            Assert.Equal("original", await ReadGodTitleAsync(library.Root, game.LaunchPath));
+            Assert.Equal((byte)0x56, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
         }
-        using (var library = await IsoLibrary.OpenAsync(root, null, "Custom", false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false))
+        using (var library = await IsoLibrary.OpenAsync(root, null, "Custom", cache, NullLogger.Instance))
         {
-            Assert.True(library.IsSingleIso);
-            Assert.Equal("Games/Custom/default.xex", Assert.Single(library.Games).LaunchPath);
-            Assert.Equal(new byte[] { 0x56 }, await ReadPayload(library, "Custom"));
+            var game = Assert.Single(library.Volume.Games);
+            Assert.Equal("Custom", game.Title);
+            Assert.Equal("Custom", await ReadGodTitleAsync(library.Root, game.LaunchPath));
+            Assert.Equal((byte)0x56, await ReadGodPayloadAsync(library.Root, game.LaunchPath));
         }
         var empty = Path.Combine(temp.Path, "empty");
         Directory.CreateDirectory(empty);
         WriteIso(empty, "nested/only.iso", 3, 4, 1, 1, 0x57);
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            IsoLibrary.OpenAsync(empty, null, null, false, cache, NullLogger.Instance, isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(empty, null, null, cache, NullLogger.Instance));
         WriteIso(root, "another.iso", 3, 4, 1, 1, 0x57);
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(root, null, null, false, cache, NullLogger.Instance, isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(root, null, null, cache, NullLogger.Instance));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(iso, null, "bad/title", false, cache, NullLogger.Instance, isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(iso, null, "bad/title", cache, NullLogger.Instance));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            IsoLibrary.OpenAsync(iso, null, @"bad\title", false, cache, NullLogger.Instance, isoMetadataLayout: false));
+            IsoLibrary.OpenAsync(iso, null, @"bad\title", cache, NullLogger.Instance));
     }
 
     [Fact]
@@ -1457,32 +1357,30 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_SnapshotChangesWithTitleAndGodOption()
+    public async Task OpenAsync_SnapshotChangesWithTitleButNotWithTheCacheDirectory()
     {
         using var temp = new TemporaryDirectory();
         var iso = WriteIso(temp.Path, "game.iso", 1, 2, 1, 1, 0x71);
         var cache = Path.Combine(temp.Path, "cache");
         string baseline;
-        using (var library = await IsoLibrary.OpenAsync(iso, null, "One", false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false))
+        using (var library = await IsoLibrary.OpenAsync(iso, null, "One", cache, NullLogger.Instance))
             baseline = library.Snapshot;
-        using (var renamed = await IsoLibrary.OpenAsync(iso, null, "Two", false, cache, NullLogger.Instance,
-                   isoMetadataLayout: false))
+        using (var renamed = await IsoLibrary.OpenAsync(iso, null, "Two", cache, NullLogger.Instance))
             Assert.NotEqual(baseline, renamed.Snapshot);
-        using var withGod = await IsoLibrary.OpenAsync(iso, null, "One", true, cache, NullLogger.Instance,
-            isoMetadataLayout: false);
-        Assert.NotEqual(baseline, withGod.Snapshot);
+        using var otherCache = await IsoLibrary.OpenAsync(iso, null, "One",
+            Path.Combine(temp.Path, "other-cache"), NullLogger.Instance);
+        Assert.Equal(baseline, otherCache.Snapshot);
     }
 
     [Fact]
-    public async Task OpenAsync_MergesGodPackagesAndReleasesCachesAndSourcesOnDispose()
+    public async Task OpenAsync_MergesGodPackagesAndReleasesSourceAndCacheHandlesOnDispose()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
-        WriteIso(root, "one.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x81);
-        WriteIso(root, "two.iso", 0x22222222, 0xBBBB0002, 1, 1, 0x82);
+        var one = WriteIso(root, "one.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x81);
+        var two = WriteIso(root, "two.iso", 0x22222222, 0xBBBB0002, 1, 1, 0x82);
         var cache = Path.Combine(temp.Path, "cache");
-        var library = await OpenRoot(root, cache, god: true);
+        var library = await OpenRoot(root, cache);
         try
         {
             Assert.Empty(library.Excluded);
@@ -1497,14 +1395,19 @@ public sealed class IsoLibraryTests
                 await header.ReadExactlyAsync(0, magic);
                 Assert.Equal("LIVE", Encoding.ASCII.GetString(magic));
             }
-            Assert.Equal(2, Directory.GetFiles(cache, "*.hashes").Length);
-            var file = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find("Games/one/payload.bin"));
+            var caches = Directory.GetFiles(cache, "*.hashes").Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal(2, caches.Length);
+            var file = GetGodData(library.Root, "Content/0000000000000000/11111111/00007000/AAAA0001");
             var payload = new byte[1];
-            await file.ReadExactlyAsync(0, payload);
+            await file.ReadExactlyAsync(0x4000, payload);
             Assert.Equal(new byte[] { 0x81 }, payload);
             library.Dispose();
-            Assert.Empty(Directory.GetFiles(cache, "*.hashes"));
-            await Assert.ThrowsAsync<ObjectDisposedException>(async () => await file.ReadExactlyAsync(0, payload));
+            Assert.Equal(caches, Directory.GetFiles(cache, "*.hashes").Order(StringComparer.Ordinal));
+            await Assert.ThrowsAsync<ObjectDisposedException>(async () => await file.ReadExactlyAsync(0x4000, payload));
+            foreach (var path in caches.Concat([one, two]))
+            {
+                using var exclusive = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
         }
         finally
         {
@@ -1513,40 +1416,38 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task OpenAsync_ExcludesDuplicateGodPackagePathInsteadOfOverwriting()
+    public async Task OpenAsync_DeduplicatesIdenticalGodContentInsteadOfRequiringAChoice()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "isos");
         WriteIso(root, "a.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x91);
-        WriteIso(root, "b.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x92);
-        var logger = new RecordingLogger();
-        using var library = await OpenRoot(root, Path.Combine(temp.Path, "cache"), god: true, logger: logger);
+        WriteIso(root, "b.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x91);
+        using var library = await OpenRoot(root, Path.Combine(temp.Path, "cache"));
 
-        var excluded = Assert.Single(library.Excluded);
-        Assert.Contains(excluded.Source, new[] { "a.iso", "b.iso" });
-        Assert.False(string.IsNullOrWhiteSpace(excluded.Reason));
-        Assert.Contains(logger.Warnings, warning => warning.Contains(excluded.Source, StringComparison.OrdinalIgnoreCase));
-        var path = "Content/0000000000000000/11111111/00007000/AAAA0001";
-        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(path));
-        Assert.Single(library.Games, game => game.GodPackage == path);
+        Assert.Empty(library.Excluded);
+        var duplicate = Assert.Single(library.Duplicates);
+        Assert.Equal("b.iso", duplicate.Source);
+        Assert.Equal("a.iso", duplicate.CanonicalSource);
+        var version = Assert.Single(Assert.Single(library.GameGroups).Versions);
+        Assert.True(library.IsAutomaticallyIncluded(version.Id));
+        Assert.Equal(new[] { version.Id }, library.ResolveSelection([]));
+        Assert.Equal("a.iso", Assert.Single(library.Volume.Games).Source);
+        await AssertGodPayloadAsync(library.Root, 0xAAAA0001, 0x91);
     }
 
     [Fact]
-    public async Task OpenAsync_SelectionCatalogIsAvailableOnlyInSelectionOnlyMode()
+    public async Task OpenAsync_DefaultVolumeIncludesEachNonConflictingCatalogSource()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
 
-        using var regular = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "regular-cache"));
-        Assert.False(regular.SelectionOnly);
-        Assert.Empty(regular.Catalog);
-        Assert.Throws<InvalidOperationException>(() => regular.ProjectSelection(Array.Empty<string>()));
-
-        using var selectable = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "selection-cache"),
-            selectionOnly: true);
-        Assert.True(selectable.SelectionOnly);
-        Assert.Equal(3, selectable.Catalog.Count);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
+        Assert.Equal(library.Catalog.Select(game => game.Id).Order(StringComparer.Ordinal),
+            library.ResolveSelection([]));
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(Assert.Single(library.Volume.Games).LaunchPath));
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(Assert.Single(library.Volume.GodPackages).PackagePath));
+        Assert.Contains(library.Volume.ContentPackages, package => package.Source == "arcade/arcadefile");
     }
 
     [Fact]
@@ -1556,8 +1457,7 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
 
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"),
-            selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
 
         Assert.Collection(library.Catalog,
             game =>
@@ -1628,10 +1528,11 @@ public sealed class IsoLibraryTests
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
-        WriteSelectableLibraryFixtures(root);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        WriteIso(root, "xbox.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x31);
+        WriteExistingGod(root, "imports", "legacy", 0x22222222, 0x7000);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var state = Path.Combine(temp.Path, "selection.json");
-        var selected = library.Catalog[0];
+        var selected = Assert.Single(library.Catalog, game => game.Kind == "iso");
         await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new[] { selected.Id }));
         var handler = new ControlTestHandler();
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
@@ -1644,24 +1545,30 @@ public sealed class IsoLibraryTests
         Assert.Contains("value=\"cards\"", html);
         Assert.Contains("value=\"list\"", html);
         Assert.Contains("Search games", html);
-        Assert.Contains("<button type=\"submit\" name=\"action\" value=\"apply\">Apply selection</button>", html);
+        Assert.Contains("<button type=\"submit\" name=\"action\" value=\"apply\">Apply active versions</button>", html);
         Assert.DoesNotContain(">Mount selection</button>", html);
         Assert.DoesNotContain(">Unmount</button>", html);
-        Assert.Contains($"value=\"{selected.Id}\" selected", html);
+        Assert.DoesNotContain($"name=\"game\" value=\"{selected.Id}\"", html);
+        Assert.Contains("Automatically included", html);
         Assert.Contains("Xbox 360", html);
+        Assert.Contains("Media AAAA0001", html);
         Assert.Empty(handler.Mounts);
         Assert.Equal(new[] { selected.Id }, JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(state)));
     }
 
     [Fact]
-    public async Task ServerControl_MarksSavedDiscGroupForMountedFilter()
+    public async Task ServerControl_MarksSavedDiscGroupActiveWithoutMarkingUnchosenConflictsActive()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteDiscSetIso(root, "first.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002]);
         WriteDiscSetIso(root, "second.iso", 0x11111111, 0x10000002, 2, 1, [0x10000001, 0x10000002]);
+        WriteDiscSetIso(root, "alternate-first.iso", 0x11111111, 0x10000001, 1, 2, [0x10000001, 0x10000002]);
+        WriteDiscSetIso(root, "alternate-second.iso", 0x11111111, 0x10000002, 2, 2, [0x10000001, 0x10000002]);
         WriteIso(root, "other.iso", 0x22222222, 1, 1, 1, 0x31);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        WriteIso(root, "other-conflict.iso", 0x22222222, 1, 1, 1, 0x32);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
+        var first = Assert.Single(library.Catalog, game => game.Source == "first.iso");
         var second = Assert.Single(library.Catalog, game => game.Source == "second.iso");
         var state = Path.Combine(temp.Path, "selection.json");
         await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new[] { second.Id }));
@@ -1673,12 +1580,13 @@ public sealed class IsoLibraryTests
         await control.Handle(page);
 
         var html = Encoding.UTF8.GetString(((MemoryStream)page.Response.Body).ToArray());
-        Assert.Contains("<legend>Show games (last saved selection)</legend>", html);
+        Assert.Contains("<legend>Configured library</legend>", html);
         Assert.Contains("name=\"mount-filter\" value=\"all\" checked", html);
         Assert.Contains("name=\"mount-filter\" value=\"mounted\"", html);
         Assert.Contains("name=\"mount-filter\" value=\"unmounted\"", html);
-        Assert.Matches("<article class=\"game\" data-mounted=\"true\">.*?first\\.iso.*?second\\.iso.*?</article>", html);
-        Assert.Matches("<article class=\"game\" data-mounted=\"false\">.*?other\\.iso.*?</article>", html);
+        Assert.Matches("<article class=\"game\" data-mounted=\"true\" data-conflict=\"true\">(?:(?!</article>).)*second\\.iso", html);
+        Assert.Contains($"value=\"{first.Id}\" checked", html);
+        Assert.Matches("<article class=\"game\" data-mounted=\"false\" data-conflict=\"true\">(?:(?!</article>).)*other\\.iso", html);
         Assert.Empty(handler.Mounts);
         Assert.Equal(new[] { second.Id }, JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(state)));
     }
@@ -1688,15 +1596,15 @@ public sealed class IsoLibraryTests
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
-        WriteSelectableLibraryFixtures(root);
-        string package = Path.Combine(root, "arcade", "arcadefile");
+        string package = WriteContentPackage(root, "arcade", "arcadefile", 0x11111111, 0x000D0000);
         byte[] bytes = await File.ReadAllBytesAsync(package);
         byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2];
         Encoding.BigEndianUnicode.GetBytes("<Game>").CopyTo(bytes, 0x411);
         BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x1712), (uint)png.Length);
         png.CopyTo(bytes, 0x171a);
         await File.WriteAllBytesAsync(package, bytes);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await IsoLibrary.OpenAsync(null, null, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance, godRoot: root);
         var arcade = Assert.Single(library.Catalog, game => game.Kind == "content");
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
             "test-only-admin-token-0123456789abcdef", Path.Combine(temp.Path, "state.json"),
@@ -1733,7 +1641,7 @@ public sealed class IsoLibraryTests
         WriteIso(temp.Path, "original.iso", 0, 0, 0, 0, 0x41,
             executableOverride: executable, executableName: "default.xbe");
 
-        using var library = await OpenSelectableLibrary(temp.Path, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(temp.Path, Path.Combine(temp.Path, "cache"));
 
         var game = Assert.Single(library.Catalog);
         Assert.Equal("Original Xbox", game.Platform);
@@ -1748,32 +1656,37 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"),
-            selectionOnly: true);
-        var iso = Assert.Single(library.Catalog, game => game.Kind == "iso");
+        WriteIso(root, "xbox-variant.iso", 0x11111111, 0xAAAA0001, 1, 1, 0x32);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
+        var iso = Assert.Single(library.Catalog, game => game.Source == "xbox.iso");
+        var variant = Assert.Single(library.Catalog, game => game.Source == "xbox-variant.iso");
         var arcade = Assert.Single(library.Catalog, game => game.Kind == "content");
+        const string isoPath = "Content/0000000000000000/11111111/00007000/AAAA0001";
         const string matchingAddon = "Content/0000000000000000/11111111/00000002/matching-addon";
         const string unmatchedAddon = "Content/0000000000000000/33333333/00000002/unmatched-addon";
         const string arcadePath = "Content/0000000000000000/11111111/000D0000/arcadefile";
 
-        Assert.Empty(Assert.IsType<VirtualDirectory>(library.Root.Find("Games")).Children);
-        Assert.Null(library.Root.Find("Content"));
+        Assert.Null(library.Root.Find(isoPath));
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(arcadePath));
+        Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(matchingAddon));
+        Assert.Null(library.Root.Find(unmatchedAddon));
         var isoProjection = library.ProjectSelection([iso.Id]);
-        Assert.IsAssignableFrom<VirtualFile>(isoProjection.Find("Games/xbox/default.xex"));
+        Assert.Equal((byte)0x31, await ReadGodPayloadAsync(isoProjection, isoPath));
         Assert.IsAssignableFrom<VirtualFile>(isoProjection.Find(matchingAddon));
         Assert.Null(isoProjection.Find(unmatchedAddon));
-        Assert.Null(isoProjection.Find(arcadePath));
+        Assert.IsAssignableFrom<VirtualFile>(isoProjection.Find(arcadePath));
 
         var arcadeProjection = library.ProjectSelection([arcade.Id]);
         Assert.IsAssignableFrom<VirtualFile>(arcadeProjection.Find(arcadePath));
-        Assert.Null(arcadeProjection.Find("Games/xbox/default.xex"));
-        Assert.IsAssignableFrom<VirtualFile>(isoProjection.Find("Games/xbox/default.xex"));
-        Assert.Empty(Assert.IsType<VirtualDirectory>(library.Root.Find("Games")).Children);
-        Assert.Null(library.Root.Find("Content"));
+        Assert.Null(arcadeProjection.Find(isoPath));
+        var variantProjection = library.ProjectSelection([variant.Id]);
+        Assert.Equal((byte)0x32, await ReadGodPayloadAsync(variantProjection, isoPath));
+        Assert.Equal((byte)0x31, await ReadGodPayloadAsync(isoProjection, isoPath));
 
-        var emptyProjection = library.ProjectSelection(Array.Empty<string>());
-        Assert.Empty(Assert.IsType<VirtualDirectory>(emptyProjection.Find("Games")).Children);
-        Assert.Null(emptyProjection.Find("Content"));
+        var defaultProjection = library.ProjectSelection([]);
+        Assert.Null(defaultProjection.Find(isoPath));
+        Assert.Null(library.Root.Find(isoPath));
+        Assert.IsAssignableFrom<VirtualFile>(defaultProjection.Find(matchingAddon));
     }
 
     [Fact]
@@ -1783,22 +1696,28 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "library");
         WriteIso(root, "game.iso", 0x11111111, 1, 1, 1, 0x31);
         WriteIsoWithContent(root, "installer.iso", "ABCD1234", 0x11111111, "<Bonus>");
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        WriteIso(root, "alternate-installer.iso", 0xFFED2000, 1, 1, 1, 0x33);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var game = Assert.Single(library.Catalog, item => item.Source == "game.iso");
         var available = Assert.Single(game.AvailableContent);
         Assert.Equal("<Bonus>", available.Name);
         Assert.StartsWith("installer.iso!/Content/", available.Source);
         Assert.Equal("Content/0000000000000000/11111111/00000002/ABCD1234", available.PackagePath);
-        var projection = library.ProjectSelection([game.Id]);
+        const string installerPath = "Content/0000000000000000/FFED2000/00007000/00000001";
+        var installer = Assert.Single(library.Catalog, item => item.Source == "installer.iso");
+        var defaults = library.ResolveSelection([]);
+        Assert.Contains(game.Id, defaults);
+        Assert.DoesNotContain(installer.Id, defaults);
+        var projection = library.ProjectSelection([]);
         var package = Assert.IsAssignableFrom<VirtualFile>(projection.Find(available.PackagePath));
         var signature = new byte[4];
         await package.ReadExactlyAsync(0, signature);
         Assert.Equal("PIRS", Encoding.ASCII.GetString(signature));
-        Assert.Null(projection.Find("Games/installer"));
-        Assert.Null(library.ProjectSelection([]).Find("Content"));
-        var installer = Assert.Single(library.Catalog, item => item.Source == "installer.iso");
+        Assert.Null(projection.Find(installerPath));
         Assert.Empty(installer.AvailableContent);
-        Assert.Null(library.ProjectSelection([installer.Id]).Find(available.PackagePath));
+        var withInstaller = library.ProjectSelection([installer.Id]);
+        Assert.IsAssignableFrom<VirtualFile>(withInstaller.Find(installerPath));
+        Assert.IsAssignableFrom<VirtualFile>(withInstaller.Find(available.PackagePath));
 
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
             "test-only-admin-token-0123456789abcdef", Path.Combine(temp.Path, "state.json"),
@@ -1820,7 +1739,7 @@ public sealed class IsoLibraryTests
         WriteContentPackage(root, "loose", "duplicate", 0x11111111, 2);
         WriteIsoWithContent(root, "duplicate.iso", "duplicate", 0x11111111, "ISO copy");
         WriteIsoWithContent(root, "invalid.iso", "invalid", 0, "Invalid");
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var game = Assert.Single(library.Catalog, item => item.Source == "game.iso");
         Assert.Equal("loose/duplicate", Assert.Single(game.AvailableContent).Source);
         Assert.Contains(library.Warnings, warning => warning.Source.StartsWith("duplicate.iso!/", StringComparison.Ordinal)
@@ -1839,7 +1758,9 @@ public sealed class IsoLibraryTests
         var page = ControlRequest("GET", true);
         await control.Handle(page);
         var html = Encoding.UTF8.GetString(((MemoryStream)page.Response.Body).ToArray());
-        Assert.Contains("<summary>ISO content warnings (2)</summary>", html);
+        Assert.Contains($"<summary>Library warnings ({library.Warnings.Count})</summary>", html);
+        Assert.Contains("Duplicate content package path", html);
+        Assert.Contains("invalid or unsupported STFS metadata", html);
     }
 
     [Fact]
@@ -1848,8 +1769,7 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"),
-            selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var validId = Assert.Single(library.Catalog, game => game.Kind == "iso").Id;
 
         Assert.Throws<ArgumentException>(() => library.ProjectSelection([validId, validId]));
@@ -1857,28 +1777,29 @@ public sealed class IsoLibraryTests
     }
 
     [Fact]
-    public async Task ProjectSelection_GroupsMatchingDiscSetsAndRejectsDifferentVersions()
+    public async Task ProjectSelection_GroupsMatchingDiscSetsAndRejectsVersionsWithConflictingPaths()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteDiscSetIso(root, "a1.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002]);
         WriteDiscSetIso(root, "a2.iso", 0x11111111, 0x10000002, 2, 1, [0x10000001, 0x10000002]);
-        WriteDiscSetIso(root, "b1.iso", 0x11111111, 0x20000001, 1, 2, [0x20000001, 0x20000002]);
-        WriteDiscSetIso(root, "b2.iso", 0x11111111, 0x20000002, 2, 2, [0x20000001, 0x20000002]);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        WriteDiscSetIso(root, "b1.iso", 0x11111111, 0x10000001, 1, 2, [0x10000001, 0x20000002]);
+        WriteDiscSetIso(root, "b2.iso", 0x11111111, 0x20000002, 2, 2, [0x10000001, 0x20000002]);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var group = Assert.Single(library.GameGroups);
         Assert.Equal(2, group.Versions.Count);
         var first = Assert.Single(group.Versions, version => version.Discs.Any(disc => disc.Source == "a1.iso"));
         var second = Assert.Single(group.Versions, version => version.Discs.Any(disc => disc.Source == "b1.iso"));
         Assert.Equal(2, first.Discs.Count);
         Assert.Equal(2, second.Discs.Count);
+        Assert.Empty(library.ResolveSelection([]));
         var projection = library.ProjectSelection([first.Id]);
-        Assert.NotNull(projection.Find("Games/a1/default.xex"));
-        Assert.NotNull(projection.Find("Games/a2/default.xex"));
-        Assert.Null(projection.Find("Games/b1/default.xex"));
+        await AssertGodPayloadAsync(projection, 0x10000001, 0x31);
+        await AssertGodPayloadAsync(projection, 0x10000002, 0x31);
+        Assert.Null(projection.Find("Content/0000000000000000/11111111/00007000/20000002"));
         Assert.Throws<ArgumentException>(() => library.ProjectSelection([first.Id, second.Id]));
         var secondDisc = Assert.Single(first.Discs, disc => disc.Source == "a2.iso");
-        Assert.NotNull(library.ProjectSelection([secondDisc.Id]).Find("Games/a1/default.xex"));
+        await AssertGodPayloadAsync(library.ProjectSelection([secondDisc.Id]), 0x10000001, 0x31);
 
         var state = Path.Combine(temp.Path, "selection.json");
         await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new[] { first.Id, secondDisc.Id }));
@@ -1888,8 +1809,9 @@ public sealed class IsoLibraryTests
         var page = ControlRequest("GET", true);
         await control.Handle(page);
         var html = Encoding.UTF8.GetString(((MemoryStream)page.Response.Body).ToArray());
-        Assert.Contains("<select", html);
-        Assert.Contains($"value=\"{first.Id}\" selected", html);
+        Assert.Contains($"name=\"game\" value=\"{first.Id}\" checked", html);
+        Assert.Contains($"name=\"game\" value=\"{second.Id}\"", html);
+        Assert.DoesNotContain($"name=\"game\" value=\"{second.Id}\" checked", html);
         Assert.Contains("a1.iso +", html);
         Assert.Contains("a2.iso", html);
         Assert.Contains("b1.iso", html);
@@ -1897,11 +1819,11 @@ public sealed class IsoLibraryTests
         await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new[] { first.Id, second.Id }));
         var savedConflict = ControlRequest("GET", true);
         await control.Handle(savedConflict);
-        Assert.Contains("saved selection contains multiple versions",
+        Assert.Contains("Cannot apply saved active versions: Conflicting package path",
             Encoding.UTF8.GetString(((MemoryStream)savedConflict.Response.Body).ToArray()));
         var conflict = ControlRequest("POST", true, new Dictionary<string, StringValues>
         {
-            ["csrf"] = csrf, ["confirm"] = "yes", ["action"] = "mount",
+            ["csrf"] = csrf, ["confirm"] = "yes", ["action"] = "apply",
             ["game"] = new StringValues([first.Id, second.Id])
         });
         await control.Handle(conflict);
@@ -1909,7 +1831,7 @@ public sealed class IsoLibraryTests
         Assert.Empty(handler.Mounts);
         var mount = ControlRequest("POST", true, new Dictionary<string, StringValues>
         {
-            ["csrf"] = csrf, ["confirm"] = "yes", ["action"] = "mount",
+            ["csrf"] = csrf, ["confirm"] = "yes", ["action"] = "apply",
             ["game"] = new StringValues(["", first.Id])
         });
         await control.Handle(mount);
@@ -1924,14 +1846,20 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteDiscSetIso(root, "a1.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002]);
-        WriteDiscSetIso(root, "copy1.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002]);
+        WriteDiscSetIso(root, "copy1.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002], payload: 0x32);
         WriteDiscSetIso(root, "a2.iso", 0x11111111, 0x10000002, 2, 1, [0x10000001, 0x10000002]);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var group = Assert.Single(library.GameGroups);
         Assert.Equal(3, group.Versions.Count);
         Assert.All(group.Versions, version => { Assert.True(version.Ambiguous); Assert.Single(version.Discs); });
         var a1 = Assert.Single(group.Versions, version => version.Discs[0].Source == "a1.iso");
-        Assert.Null(library.ProjectSelection([a1.Id]).Find("Games/a2/default.xex"));
+        var copy1 = Assert.Single(group.Versions, version => version.Discs[0].Source == "copy1.iso");
+        var a2 = Assert.Single(group.Versions, version => version.Discs[0].Source == "a2.iso");
+        Assert.Equal(new[] { a2.Id }, library.ResolveSelection([]));
+        Assert.Equal(new[] { a1.Id, a2.Id }.Order(StringComparer.Ordinal), library.ResolveSelection([a1.Id]));
+        Assert.Throws<ArgumentException>(() => library.ProjectSelection([a1.Id, copy1.Id]));
+        await AssertGodPayloadAsync(library.ProjectSelection([a1.Id]), 0x10000001, 0x31);
+        await AssertGodPayloadAsync(library.ProjectSelection([copy1.Id]), 0x10000001, 0x32);
     }
 
     [Fact]
@@ -1942,7 +1870,7 @@ public sealed class IsoLibraryTests
         WriteDiscSetIso(root, "incomplete.iso", 0x11111111, 0x10000001, 1, 1, [0x10000001, 0x10000002]);
         WriteIso(root, "installer-a.iso", 0xffed2000, 1, 1, 1, 0x31);
         WriteIso(root, "installer-b.iso", 0xffed2000, 2, 1, 1, 0x31);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
 
         Assert.Equal(3, library.GameGroups.Count);
         var version = Assert.Single(Assert.Single(library.GameGroups,
@@ -1967,16 +1895,16 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "library");
         WriteDiscSetIso(root, "bad.iso", 0x11111111, 0x10000001, 1, 1,
             [0x10000001, 0x10000002], size, offset);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var version = Assert.Single(Assert.Single(library.GameGroups).Versions);
         Assert.True(version.Ambiguous);
         Assert.Single(version.Discs);
         Assert.Contains(library.Warnings, warning => warning.Reason.Contains("disc-set metadata", StringComparison.OrdinalIgnoreCase));
-        Assert.NotNull(library.ProjectSelection([version.Id]).Find("Games/bad/default.xex"));
+        await AssertGodPayloadAsync(library.ProjectSelection([version.Id]), 0x10000001, 0x31);
     }
 
     [Fact]
-    public async Task GameGroups_HideVerifiedInstallDiscButKeepAmbiguousSources()
+    public async Task GameGroups_KeepInstallerVariantsSelectableAndExposeMatchingAddOns()
     {
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
@@ -1984,16 +1912,22 @@ public sealed class IsoLibraryTests
         WriteIsoWithContent(root, "Content Install Disc.iso", "one", 0x11111111, "Bonus");
         WriteIsoWithContent(root, "unknown.iso", "two", 0x11111111, "Other");
         WriteIsoWithContent(root, "Broken Install Disc.iso", "three", 0x11111111, "Third", addInvalidContent: true);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
-        Assert.True(Assert.Single(library.Catalog, game => game.Source == "Content Install Disc.iso").ContentOnly);
-        Assert.False(Assert.Single(library.Catalog, game => game.Source == "unknown.iso").ContentOnly);
-        Assert.False(Assert.Single(library.Catalog, game => game.Source == "Broken Install Disc.iso").ContentOnly);
-        Assert.DoesNotContain(library.GameGroups.SelectMany(group => group.Versions).SelectMany(version => version.Discs),
-            game => game.Source == "Content Install Disc.iso");
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
+        var versions = library.GameGroups.SelectMany(group => group.Versions).ToArray();
+        foreach (var source in new[] { "Content Install Disc.iso", "unknown.iso", "Broken Install Disc.iso" })
+        {
+            var installer = Assert.Single(versions, version => version.Discs[0].Source == source);
+            Assert.False(library.IsAutomaticallyIncluded(installer.Id));
+            Assert.IsAssignableFrom<VirtualFile>(library.ProjectSelection([installer.Id]).Find(
+                "Content/0000000000000000/FFED2000/00007000/00000001"));
+        }
         var main = Assert.Single(library.Catalog, game => game.Source == "game.iso");
-        var projection = library.ProjectSelection([main.Id]);
-        Assert.NotNull(projection.Find("Content/0000000000000000/11111111/00000002/one"));
-        Assert.Null(projection.Find("Games/Content Install Disc"));
+        Assert.Equal(new[] { main.Id }, library.ResolveSelection([]));
+        var projection = library.ProjectSelection([]);
+        foreach (var name in new[] { "one", "two", "three" })
+            Assert.IsAssignableFrom<VirtualFile>(projection.Find($"Content/0000000000000000/11111111/00000002/{name}"));
+        Assert.Contains(library.Warnings, warning => warning.Source.StartsWith("Broken Install Disc.iso!/", StringComparison.Ordinal)
+            && warning.Reason.Contains("header is truncated", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2004,12 +1938,11 @@ public sealed class IsoLibraryTests
         const string source = "Dark Souls II (World) (En,Fr) (Disc 2).iso";
         WriteIso(root, "game.iso", 0x11111111, 0x22222222, 1, 1, 0x31);
         WriteIsoWithContent(root, source, "one", 0x11111111, "Bonus");
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var installer = Assert.Single(library.Catalog, game => game.Source == source);
         Assert.Equal("Dark Souls II (Disc 2) [Installer]", installer.Title);
-        Assert.False(installer.ContentOnly);
         Assert.Contains(installer.Id, library.ResolveSelection([]));
         var projection = library.ProjectSelection([]);
         Assert.NotNull(projection.Find("Content/0000000000000000/11111111/00000002/one"));
@@ -2033,8 +1966,8 @@ public sealed class IsoLibraryTests
         BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(3 * 2048 + 40), 0x33333333);
         BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(3 * 2048 + 52), 0x11111111);
         File.WriteAllBytes(path, image);
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var game = Assert.Single(library.Catalog, item => item.Source == "game.iso");
         var installer = Assert.Single(library.Catalog, item => item.Source == installerSource);
@@ -2058,8 +1991,8 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteIsoWithContent(root, source, "one", 0x11111111, "Bonus");
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var installer = Assert.Single(library.Catalog);
         Assert.Equal(expected, installer.Title);
@@ -2082,11 +2015,10 @@ public sealed class IsoLibraryTests
         WriteIso(root, "game.iso", 0x11111111, 0x22222222, 1, 1, 0x31);
         WriteIsoWithContent(root, "Content Install Disc.iso", "one", 0x11111111, "Bonus");
         AddInstallerRootFile(Path.Combine(root, "Content Install Disc.iso"), rootName, validUpdate);
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var installer = Assert.Single(library.Catalog, game => game.Source == "Content Install Disc.iso");
-        Assert.False(installer.ContentOnly);
         Assert.Contains(library.GameGroups.SelectMany(group => group.Versions).SelectMany(version => version.Discs),
             game => game.Id == installer.Id);
         var warning = Assert.Single(library.Warnings, item =>
@@ -2107,7 +2039,7 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var handler = new ControlTestHandler();
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
             "test-only-admin-token-0123456789abcdef", Path.Combine(temp.Path, "selection.json"),
@@ -2141,8 +2073,8 @@ public sealed class IsoLibraryTests
         uint[] mediaIds = [0x10000001];
         WriteDiscSetIso(root, "release-a.iso", 0x11111111, mediaIds[0], 1, 1, mediaIds, payload: 0xA1);
         WriteDiscSetIso(root, "release-b.iso", 0x11111111, mediaIds[0], 1, 2, mediaIds, payload: 0xB1);
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
         var automatic = Assert.Single(library.Catalog, game => game.Source == "automatic.iso");
         var releaseA = Assert.Single(library.Catalog, game => game.Source == "release-a.iso");
         var releaseB = Assert.Single(library.Catalog, game => game.Source == "release-b.iso");
@@ -2213,9 +2145,10 @@ public sealed class IsoLibraryTests
         var root = Path.Combine(temp.Path, "isos");
         WriteIso(root, "first.iso", 0x12345678, 0x55667788, 1, 1, 0x31, displayTitle: "Same title");
         WriteIso(root, "second.iso", 0x12345678, 0x55667788, 1, 1, 0x31, displayTitle: "Same title");
+        WriteIso(root, "fallback.iso", 0x11223344, 0x55667788, 1, 1, 0x31);
         WriteIso(root, "invalid.iso", 0x87654321, 0x88776655, 1, 1, 0x32, missingXex: true);
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
         var handler = new ControlTestHandler();
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
             "test-only-admin-token-0123456789abcdef", Path.Combine(temp.Path, "selection.json"),
@@ -2225,14 +2158,17 @@ public sealed class IsoLibraryTests
         await control.Handle(page);
 
         var html = Encoding.UTF8.GetString(((MemoryStream)page.Response.Body).ToArray());
-        Assert.Contains(library.Warnings, warning => warning.Source == "second.iso" &&
-            warning.Reason.Contains("Duplicate ISO metadata folder", StringComparison.Ordinal));
+        var warning = Assert.Single(library.Warnings);
+        Assert.Equal("fallback.iso", warning.Source);
+        Assert.Contains("Using ISO filename for display title", warning.Reason);
         Assert.Contains(library.Excluded, item => item.Source == "invalid.iso");
         Assert.Contains($"<summary>Library warnings ({library.Warnings.Count})</summary>", html);
-        Assert.Contains("second.iso: Duplicate ISO metadata folder", html);
+        Assert.Contains("fallback.iso: Using ISO filename for display title", html);
         Assert.Contains($"<summary>Excluded sources ({library.Excluded.Count})</summary>", html);
         Assert.Contains("invalid.iso:", html);
-        Assert.DoesNotContain("ISO content warnings", html);
+        Assert.Contains("<summary>Duplicate GOD sources (1)</summary>", html);
+        Assert.Contains("second.iso", html);
+        Assert.Contains("using first.iso", html);
     }
 
     [Fact]
@@ -2246,8 +2182,8 @@ public sealed class IsoLibraryTests
         WriteIso(root, "other-a.iso", 0x22222222, 0x20000001, 1, 1, 0xA2);
         WriteIso(root, "other-b.iso", 0x22222222, 0x20000001, 1, 1, 0xB2);
         WriteIso(root, "always.iso", 0x33333333, 0x30000001, 1, 1, 0xC3);
-        using var library = await IsoLibrary.OpenAsync(null, root, null, false,
-            Path.Combine(temp.Path, "cache"), NullLogger.Instance, isoMetadataLayout: false, autoLibrary: true);
+        using var library = await IsoLibrary.OpenAsync(null, root, null,
+            Path.Combine(temp.Path, "cache"), NullLogger.Instance);
 
         var firstGroup = Assert.Single(library.GameGroups,
             group => group.Key.EndsWith("11111111", StringComparison.Ordinal));
@@ -2296,7 +2232,6 @@ public sealed class IsoLibraryTests
         Assert.Contains("conflict-a.iso", html);
         Assert.Contains("conflict-b.iso", html);
         Assert.Contains("automatic.iso", html);
-        Assert.Contains("data-auto=\"true\"", html);
         Assert.Contains("game.dataset.conflict === 'true'", html);
         Assert.DoesNotContain("Needs a choice", html);
         var cards = Regex.Matches(html, "<article class=\"game\".*?</article>", RegexOptions.Singleline)
@@ -2354,7 +2289,7 @@ public sealed class IsoLibraryTests
         using var temp = new TemporaryDirectory();
         var root = Path.Combine(temp.Path, "library");
         WriteSelectableLibraryFixtures(root);
-        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"), selectionOnly: true);
+        using var library = await OpenSelectableLibrary(root, Path.Combine(temp.Path, "cache"));
         var handler = new ControlTestHandler();
         var state = Path.Combine(temp.Path, "selection.json");
         var control = new ServerControl(library, "http://pi.test:8080", "http://server.test:8081",
@@ -2403,7 +2338,7 @@ public sealed class IsoLibraryTests
         });
         await control.Handle(failedEmpty);
         Assert.Equal(502, failedEmpty.Response.StatusCode);
-        Assert.Equal("/agent/unmount", handler.LastPath);
+        Assert.Equal("/agent/mount", handler.LastPath);
         Assert.Equal(new[] { selected }, JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(state)));
 
         handler.Reject = false;
@@ -2413,9 +2348,9 @@ public sealed class IsoLibraryTests
         });
         await control.Handle(empty);
         Assert.Equal(200, empty.Response.StatusCode);
-        Assert.Equal("/agent/unmount", handler.LastPath);
+        Assert.Equal("/agent/mount", handler.LastPath);
         Assert.Empty(JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(state))!);
-        Assert.Contains("No games selected; USB disconnected.",
+        Assert.Contains("Active versions applied. Non-conflicting versions are included automatically",
             Encoding.UTF8.GetString(((MemoryStream)empty.Response.Body).ToArray()));
     }
 
@@ -2469,11 +2404,8 @@ public sealed class IsoLibraryTests
         WriteContentPackage(root, "addons", "unmatched-addon", 0x33333333, 0x00000002);
     }
 
-    private static Task<IsoLibrary> OpenSelectableLibrary(string root, string cache, bool selectionOnly = false,
-        bool autoLibrary = false, int sectorBytes = Fat32Disk.SectorSize) =>
-        IsoLibrary.OpenAsync(null, root, null, false, cache, NullLogger.Instance,
-            isoMetadataLayout: false, godRoot: root, selectionOnly: selectionOnly,
-            sectorBytes: sectorBytes, autoLibrary: autoLibrary);
+    private static Task<IsoLibrary> OpenSelectableLibrary(string root, string cache) =>
+        IsoLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance, godRoot: root);
 
     private static async Task CopyGodPackageAsync(VirtualDirectory sourceRoot, string contentPath, string destinationRoot)
     {
@@ -2499,14 +2431,9 @@ public sealed class IsoLibraryTests
         return bytes;
     }
 
-    private static async Task AssertGodPayloadAsync(VirtualDirectory root, uint mediaId, byte expected)
-    {
-        var data = Assert.IsAssignableFrom<VirtualFile>(root.Find(
-            $"Content/0000000000000000/11111111/00007000/{mediaId:X8}.data/Data0000"));
-        var actual = new byte[1];
-        await data.ReadExactlyAsync(0x4000, actual);
-        Assert.Equal(expected, actual[0]);
-    }
+    private static async Task AssertGodPayloadAsync(VirtualDirectory root, uint mediaId, byte expected) =>
+        Assert.Equal(expected,
+            await ReadGodPayloadAsync(root, $"Content/0000000000000000/11111111/00007000/{mediaId:X8}"));
 
     private static string WriteContentPackage(string root, string relative, string name, uint titleId, uint type)
     {
@@ -2553,38 +2480,34 @@ public sealed class IsoLibraryTests
         return (headerPath, partPath);
     }
 
-    private static Task<IsoLibrary> OpenRoot(string root, string cache, bool god = false, ILogger? logger = null) =>
-        IsoLibrary.OpenAsync(null, root, null, god, cache, logger ?? NullLogger.Instance,
-            isoMetadataLayout: false);
+    private static Task<IsoLibrary> OpenRoot(string root, string cache, ILogger? logger = null) =>
+        IsoLibrary.OpenAsync(null, root, null, cache, logger ?? NullLogger.Instance);
 
-    private static async Task<byte[]> ReadPayload(IsoLibrary library, string gamePath)
+    private static VirtualFile GetGodData(VirtualDirectory root, string packagePath) =>
+        Assert.IsAssignableFrom<VirtualFile>(root.Find(packagePath + ".data/Data0000"));
+
+    private static async Task<byte> ReadGodPayloadAsync(VirtualDirectory root, string packagePath)
     {
-        var file = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find($"Games/{gamePath}/payload.bin"));
         var bytes = new byte[1];
-        await file.ReadExactlyAsync(0, bytes);
+        // The small synthetic ISOs fit in one SVOD group, after its two hash tables.
+        await GetGodData(root, packagePath).ReadExactlyAsync(0x2000 + 4 * 2048, bytes);
+        return bytes[0];
+    }
+
+    private static async Task<byte[]> ReadGodExecutableAsync(VirtualDirectory root, string packagePath, int length)
+    {
+        var bytes = new byte[length];
+        await GetGodData(root, packagePath).ReadExactlyAsync(0x2000 + 3 * 2048, bytes);
         return bytes;
     }
 
-    private static async Task<byte[]> ReadPayloadAt(IsoLibrary library, string launchPath)
+    private static async Task<string> ReadGodTitleAsync(VirtualDirectory root, string packagePath)
     {
-        var payloadPath = launchPath[..^"default.xex".Length] + "payload.bin";
-        var file = Assert.IsAssignableFrom<VirtualFile>(library.Root.Find(payloadPath));
-        var bytes = new byte[1];
-        await file.ReadExactlyAsync(0, bytes);
-        return bytes;
+        var header = Assert.IsAssignableFrom<VirtualFile>(root.Find(packagePath));
+        var title = new byte[128];
+        await header.ReadExactlyAsync(0x411, title);
+        return Encoding.BigEndianUnicode.GetString(title).TrimEnd('\0');
     }
-
-    private static byte PayloadFor(string source) => source switch
-    {
-        "01-exact.iso" => 0x71,
-        "02-exact.iso" => 0x72,
-        "03-slash.iso" => 0x73,
-        "04-question.iso" => 0x74,
-        "05-lower.iso" => 0x75,
-        "06-upper.iso" => 0x76,
-        "07-exact.iso" => 0x77,
-        _ => throw new ArgumentOutOfRangeException(nameof(source), source, "Unknown fixture source.")
-    };
 
     private static string WriteIso(string root, string relative, uint title, uint media,
         byte disc, byte discCount, byte payload, bool missingXex = false, string? displayTitle = null,

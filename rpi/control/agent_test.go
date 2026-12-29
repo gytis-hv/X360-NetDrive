@@ -63,7 +63,7 @@ func TestAgentMountPreflightsBeforeDisconnecting(t *testing.T) {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true,"sectorBytes":512}`))
+		w.Write([]byte(`{"disk":"/exports/123456789012345678901234/disk","diskBytes":8192,"readOnly":true,"sectorBytes":4096,"godOnly":true}`))
 	}))
 	defer source.Close()
 	var calls []string
@@ -100,7 +100,7 @@ func TestAgentMountPreflightsBeforeDisconnecting(t *testing.T) {
 		t.Fatal(err)
 	}
 	config, err := os.ReadFile(filepath.Join(stateDir, "source.conf"))
-	if err != nil || string(config) != "DISK_URL='"+source.URL+"/exports/123456789012345678901234/disk'\n" {
+	if err != nil || string(config) != "DISK_URL='"+source.URL+"/exports/123456789012345678901234/disk'\nSECTOR_BYTES=4096\n" {
 		t.Fatalf("reconnect did not restore the selection: %q %v", config, err)
 	}
 }
@@ -135,7 +135,7 @@ func TestAgentUnmountClearsActiveSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	config, err := os.ReadFile(filepath.Join(stateDir, "source.conf"))
-	if err != nil || string(config) != "DISK_URL=''\n" {
+	if err != nil || string(config) != "DISK_URL=''\nSECTOR_BYTES=4096\n" {
 		t.Fatalf("unmounted source was recreated: %q %v", config, err)
 	}
 }

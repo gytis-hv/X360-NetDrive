@@ -9,11 +9,10 @@ internal sealed class Fat32CapacityException(string message) : IOException(messa
 /// <summary>A read-only, on-demand MBR disk containing a single FAT32 volume.</summary>
 public sealed class Fat32Disk : VirtualFile
 {
-    public const int SectorSize = 512;
-    public const long MaximumDiskBytes = 2L * 1024 * 1024 * 1024 * 1024 - SectorSize;
-    private readonly byte sectorsPerCluster;
-    private readonly int clusterSize;
-    private readonly long maximumDiskBytes;
+    public const int SectorSize = 4096;
+    public const long MaximumDiskBytes = 16L * 1024 * 1024 * 1024 * 1024 - SectorSize;
+    private const byte sectorsPerCluster = 16;
+    private const int clusterSize = SectorSize * sectorsPerCluster;
     private const uint PartitionStart = 2048;
     private const uint ReservedSectors = 32;
     private const uint MinimumClusters = 65536;
@@ -30,23 +29,11 @@ public sealed class Fat32Disk : VirtualFile
     private readonly long dataStart;
     private readonly uint clusterCount;
     public override long Length { get; }
-    public int SectorBytes { get; }
+    public int SectorBytes => SectorSize;
 
-    public static long GetMaximumDiskBytes(int sectorBytes) => sectorBytes switch
-    {
-        SectorSize => MaximumDiskBytes,
-        4096 => 16L * 1024 * 1024 * 1024 * 1024 - 4096,
-        _ => throw new ArgumentOutOfRangeException(nameof(sectorBytes), "Supported logical sector sizes are 512 and 4096 bytes.")
-    };
-
-    public Fat32Disk(VirtualDirectory root, string label = "X360NET", uint volumeId = 0x58333630,
-        int sectorBytes = SectorSize)
+    public Fat32Disk(VirtualDirectory root, string label = "X360NET", uint volumeId = 0x58333630)
         : base("disk.img", (root ?? throw new ArgumentNullException(nameof(root))).LastModified)
     {
-        maximumDiskBytes = GetMaximumDiskBytes(sectorBytes);
-        SectorBytes = sectorBytes;
-        sectorsPerCluster = sectorBytes == SectorSize ? (byte)64 : (byte)16;
-        clusterSize = sectorBytes * sectorsPerCluster;
         var volumeLabel = MakeVolumeLabel(label);
         var directories = new List<DirectoryLayout>();
         var seenDirectories = new HashSet<VirtualDirectory>(ReferenceEqualityComparer.Instance);
@@ -109,7 +96,7 @@ public sealed class Fat32Disk : VirtualFile
         var entriesPerSector = SectorBytes / sizeof(uint);
         var fatSectors = (totalClusters + 2 + (ulong)entriesPerSector - 1) / (ulong)entriesPerSector;
         var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * sectorsPerCluster);
-        if ((PartitionStart + partitionSectors) * (ulong)SectorBytes > (ulong)maximumDiskBytes)
+        if ((PartitionStart + partitionSectors) * (ulong)SectorBytes > (ulong)MaximumDiskBytes)
             throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
         if (partitionSectors > uint.MaxValue || PartitionStart + partitionSectors > (ulong)uint.MaxValue + 1)
             throw new Fat32CapacityException("MBR sector address limit exceeded.");
@@ -190,7 +177,7 @@ public sealed class Fat32Disk : VirtualFile
         var count = ((ulong)bytes + (ulong)clusterSize - 1) / (ulong)clusterSize;
         if (count == 0 || nextCluster + count - 2 > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
-        if (nextCluster + count - 2 > (ulong)(maximumDiskBytes / clusterSize))
+        if (nextCluster + count - 2 > (ulong)(MaximumDiskBytes / clusterSize))
             throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
         var start = (uint)nextCluster;
         allocations.Add(new Allocation(start, (uint)count));

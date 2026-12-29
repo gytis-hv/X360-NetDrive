@@ -21,8 +21,6 @@ internal static class GameGrouping
                 {
                     DiscMediaIds = ordered.Select(game => game.DiscMediaIds).FirstOrDefault(ids => ids.Length > 0) ?? []
                 };
-            if (ordered.Any(game => game.ContentOnly))
-                canonical = canonical with { ContentOnly = true };
             games.Add(canonical);
             foreach (var duplicate in ordered.Skip(1))
                 duplicates.Add(new LibraryDuplicate(duplicate.Source, canonical.Source,
@@ -31,11 +29,10 @@ internal static class GameGrouping
         return (games.ToArray(), duplicates.ToArray());
     }
 
-    public static GameGroup[] Build(IReadOnlyList<SelectableGame> catalog, bool matchGodDiscs = false)
+    public static GameGroup[] Build(IReadOnlyList<SelectableGame> catalog)
     {
-        return catalog.Where(game => !game.ContentOnly)
-            .GroupBy(GroupKey, StringComparer.OrdinalIgnoreCase)
-            .Select(group => new GameGroup(group.Key, group.First().Title, BuildVersions(group.ToArray(), catalog, matchGodDiscs)))
+        return catalog.GroupBy(GroupKey, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new GameGroup(group.Key, group.First().Title, BuildVersions(group.ToArray())))
             .OrderBy(group => group.Title, StringComparer.OrdinalIgnoreCase)
             .ThenBy(group => group.Key, StringComparer.Ordinal).ToArray();
     }
@@ -43,7 +40,7 @@ internal static class GameGrouping
     private static string GroupKey(SelectableGame game) =>
         game.TitleId is "00000000" or "FFED2000" ? game.Id : $"{game.Platform}\0{game.TitleId}";
 
-    private static GameVersion[] BuildVersions(SelectableGame[] games, IReadOnlyList<SelectableGame> catalog, bool matchGodDiscs)
+    private static GameVersion[] BuildVersions(SelectableGame[] games)
     {
         var result = new List<GameVersion>();
         var eligible = games.Where(HasDiscSet).ToHashSet();
@@ -56,28 +53,23 @@ internal static class GameGrouping
                 continue;
             }
             var first = discs[0];
-            var installedIds = catalog.Where(game => game.ContentOnly && GroupKey(game) == GroupKey(first) &&
-                HasDiscSet(game) && SetKey(game) == set.Key)
-                .Select(game => game.MediaId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             int missing = first.DiscMediaIds.Count(id =>
-                !discs.Any(disc => string.Equals(disc.MediaId, id.ToString("X8"), StringComparison.OrdinalIgnoreCase)) &&
-                !installedIds.Contains(id.ToString("X8")));
+                !discs.Any(disc => string.Equals(disc.MediaId, id.ToString("X8"), StringComparison.OrdinalIgnoreCase)));
             result.Add(new GameVersion(first.Id, discs, false, missing));
         }
         var pairedGod = new HashSet<SelectableGame>();
-        if (matchGodDiscs)
-            foreach (var set in games.Where(game => !eligible.Contains(game) && game.Kind == "god" && game.DiscCount > 1)
-                .GroupBy(game => (game.Version, game.DiscCount)))
-            {
-                var discs = set.OrderBy(game => game.DiscNumber).ToArray();
-                if (discs.Length != set.Key.DiscCount ||
-                    !discs.Select(game => (int)game.DiscNumber).SequenceEqual(Enumerable.Range(1, discs.Length)) ||
-                    discs.Any(game => game.MediaId is null) ||
-                    discs.Select(game => game.MediaId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != discs.Length)
-                    continue;
-                pairedGod.UnionWith(discs);
-                result.Add(new GameVersion(discs[0].Id, discs, false, 0));
-            }
+        foreach (var set in games.Where(game => !eligible.Contains(game) && game.Kind == "god" && game.DiscCount > 1)
+            .GroupBy(game => (game.Version, game.DiscCount)))
+        {
+            var discs = set.OrderBy(game => game.DiscNumber).ToArray();
+            if (discs.Length != set.Key.DiscCount ||
+                !discs.Select(game => (int)game.DiscNumber).SequenceEqual(Enumerable.Range(1, discs.Length)) ||
+                discs.Any(game => game.MediaId is null) ||
+                discs.Select(game => game.MediaId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != discs.Length)
+                continue;
+            pairedGod.UnionWith(discs);
+            result.Add(new GameVersion(discs[0].Id, discs, false, 0));
+        }
         result.AddRange(games.Where(game => !eligible.Contains(game) && !pairedGod.Contains(game))
             .Select(game => new GameVersion(game.Id, [game], game.DiscCount > 1, 0)));
         return result.OrderBy(version => version.Discs[0].Source, StringComparer.OrdinalIgnoreCase)

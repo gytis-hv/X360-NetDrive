@@ -124,8 +124,7 @@ func discoveryClient() *http.Client {
 }
 
 type diskSource struct {
-	URL         string
-	SectorBytes int
+	URL string
 }
 
 func discoverSelection(ctx context.Context, client *http.Client, selected selection) (string, error) {
@@ -174,11 +173,12 @@ func discoverDisk(ctx context.Context, client *http.Client, selected selection) 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&manifest); err != nil {
 		return diskSource{}, fmt.Errorf("invalid disk manifest: %w", err)
 	}
-	maximumBytes := int64(2199023255040)
-	if manifest.SectorBytes == 4096 && manifest.GodOnly {
-		maximumBytes = 17592186040320
-	} else if manifest.SectorBytes != 512 {
-		return diskSource{}, errors.New("server returned unsupported disk geometry; 4K requires a GOD-only export")
+	const maximumBytes int64 = 17592186040320
+	if manifest.SectorBytes != 4096 {
+		return diskSource{}, errors.New("server returned unsupported disk geometry; only 4096-byte GOD-only exports are supported")
+	}
+	if !manifest.GodOnly {
+		return diskSource{}, errors.New("server returned a non-GOD-only disk manifest")
 	}
 	disk, err := base.Parse(manifest.Disk)
 	if manifest.Disk == "" || err != nil || disk.Scheme != base.Scheme || disk.Host != base.Host ||
@@ -187,7 +187,7 @@ func discoverDisk(ctx context.Context, client *http.Client, selected selection) 
 		manifest.DiskBytes > maximumBytes || manifest.DiskBytes%int64(manifest.SectorBytes) != 0 {
 		return diskSource{}, errors.New("server returned an invalid read-only disk manifest")
 	}
-	return diskSource{URL: disk.String(), SectorBytes: manifest.SectorBytes}, nil
+	return diskSource{URL: disk.String()}, nil
 }
 
 func prepareSources(ctx context.Context, configFile, stateDir string, client *http.Client) error {
@@ -196,7 +196,6 @@ func prepareSources(ctx context.Context, configFile, stateDir string, client *ht
 		return err
 	}
 	address := ""
-	sectorBytes := 512
 	if selected != nil {
 		var disk diskSource
 		disk, err = discoverDisk(ctx, client, *selected)
@@ -204,12 +203,9 @@ func prepareSources(ctx context.Context, configFile, stateDir string, client *ht
 			return err
 		}
 		address = disk.URL
-		sectorBytes = disk.SectorBytes
 	}
 	quoted := "'" + strings.ReplaceAll(address, "'", "'\"'\"'") + "'"
 	config := "DISK_URL=" + quoted + "\n"
-	if sectorBytes == 4096 {
-		config += "SECTOR_BYTES=4096\n"
-	}
+	config += "SECTOR_BYTES=4096\n"
 	return atomicWrite(filepath.Join(stateDir, "source.conf"), []byte(config))
 }

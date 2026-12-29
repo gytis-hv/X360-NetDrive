@@ -164,8 +164,7 @@ public sealed class ServerControl
                         throw new ArgumentException("Unknown control action.");
                     if (action != "unmount")
                         library.ProjectSelection(games);
-                    var piAction = action == "unmount" || (action == "apply" && games.Length == 0 && !library.AutoLibrary)
-                        ? "unmount" : "mount";
+                    var piAction = action == "unmount" ? "unmount" : "mount";
                     var target = await ResolvePi(context.RequestAborted);
                     using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(target, "/agent/" + piAction));
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -192,9 +191,7 @@ public sealed class ServerControl
                         }
                     }
                     message = action == "unmount" ? "Unmount requested. The saved game selection is retained." :
-                        piAction == "unmount" ? "Selection applied. No games selected; USB disconnected." :
-                        library.AutoLibrary ? "Active versions applied. Non-conflicting versions are included automatically; the Xbox may need a library rescan." :
-                        "Selection applied. Check the Pi status below; the Xbox may need a library rescan.";
+                        "Active versions applied. Non-conflicting versions are included automatically; the Xbox may need a library rescan.";
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or HttpRequestException or IOException or TaskCanceledException or SocketException)
                 {
@@ -230,17 +227,14 @@ public sealed class ServerControl
                 error = $"Cannot read saved selection: {ex.Message}";
             }
         }
-        if (library.AutoLibrary)
+        try
         {
-            try
-            {
-                selected = library.ResolveSelection(selected);
-            }
-            catch (ArgumentException ex)
-            {
-                error = $"Cannot apply saved active versions: {ex.Message} Choose the versions again before applying.";
-                selected = library.ResolveSelection([]);
-            }
+            selected = library.ResolveSelection(selected);
+        }
+        catch (ArgumentException ex)
+        {
+            error = $"Cannot apply saved active versions: {ex.Message} Choose the versions again before applying.";
+            selected = library.ResolveSelection([]);
         }
         string status;
         try
@@ -258,44 +252,31 @@ public sealed class ServerControl
             status = $"Pi unavailable: {ex.Message}";
         }
         static string Escape(string value) => WebUtility.HtmlEncode(value);
-        string pageTitle = library.AutoLibrary ? "Active versions" : "Game selection";
+        const string pageTitle = "Active versions";
         var html = new StringBuilder("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
             .Append(pageTitle).Append(" | X360 NetDrive</title><style nonce=\"")
             .Append(nonce).Append("\">").Append(Styles).Append("</style></head><body><main><h1>").Append(pageTitle).Append("</h1>");
         if (error is not null) html.Append("<p role=\"alert\">").Append(Escape(error)).Append("</p>");
         if (message is not null) html.Append("<p role=\"status\">").Append(Escape(message)).Append("</p>");
-        var savedConflicts = library.AutoLibrary ? [] : library.GameGroups.Where(group => group.Versions.Count(version =>
-            version.Discs.Any(disc => selected.Contains(disc.Id, StringComparer.Ordinal))) > 1).ToArray();
-        if (savedConflicts.Length > 0)
-            html.Append("<p role=\"alert\">The saved selection contains multiple versions of: ")
-                .Append(Escape(string.Join(", ", savedConflicts.Select(group => group.Title))))
-                .Append(". Review this game and choose at most one version before mounting.</p>");
-        if (library.Catalog.Any(game => game.ContentOnly && selected.Contains(game.Id, StringComparer.Ordinal)))
-            html.Append("<p role=\"alert\">The saved selection includes an install disc now exposed as content; review the selection before mounting.</p>");
-        var contentWarnings = library.AutoLibrary ? library.Warnings.ToArray() :
-            library.Warnings.Where(warning => warning.Reason.StartsWith("Unable to expose ISO content:", StringComparison.Ordinal)).ToArray();
+        var contentWarnings = library.Warnings.ToArray();
         if (contentWarnings.Length > 0)
         {
-            html.Append("<details><summary>").Append(library.AutoLibrary ? "Library warnings (" : "ISO content warnings (")
-                .Append(contentWarnings.Length).Append(")</summary><ul>");
+            html.Append("<details><summary>Library warnings (").Append(contentWarnings.Length).Append(")</summary><ul>");
             foreach (var warning in contentWarnings)
                 html.Append("<li>").Append(Escape(warning.Source)).Append(": ").Append(Escape(warning.Reason)).Append("</li>");
             html.Append("</ul></details>");
         }
-        if (library.AutoLibrary && library.Excluded.Count > 0)
+        if (library.Excluded.Count > 0)
         {
             html.Append("<details><summary>Excluded sources (").Append(library.Excluded.Count).Append(")</summary><ul>");
             foreach (var excluded in library.Excluded)
                 html.Append("<li>").Append(Escape(excluded.Source)).Append(": ").Append(Escape(excluded.Reason)).Append("</li>");
             html.Append("</ul></details>");
         }
-        if (library.AutoLibrary)
-        {
-            html.Append("<p>Versions with distinct package paths are included automatically, including incomplete or unconfirmed disc sets. Versions with conflicting paths require a choice. The Xbox may merge entries sharing a title ID. Applying changes reconnects USB.</p>");
-            if (library.GameGroups.SelectMany(group => group.Versions)
-                .Any(version => !library.IsAutomaticallyIncluded(version.Id)))
-                html.Append("<p role=\"status\">Some versions have conflicting package paths; choose at most one for each conflicting path.</p>");
-        }
+        html.Append("<p>Versions with distinct package paths are included automatically, including incomplete or unconfirmed disc sets. Versions with conflicting paths require a choice. The Xbox may merge entries sharing a title ID. Applying changes reconnects USB.</p>");
+        if (library.GameGroups.SelectMany(group => group.Versions)
+            .Any(version => !library.IsAutomaticallyIncluded(version.Id)))
+            html.Append("<p role=\"status\">Some versions have conflicting package paths; choose at most one for each conflicting path.</p>");
         if (library.Duplicates.Count > 0)
         {
             html.Append("<details><summary>Duplicate GOD sources (").Append(library.Duplicates.Count).Append(")</summary><ul>");
@@ -304,93 +285,44 @@ public sealed class ServerControl
                     .Append(Escape(duplicate.CanonicalSource)).Append(". ").Append(Escape(duplicate.Reason)).Append("</li>");
             html.Append("</ul></details>");
         }
-        html.Append("<p>Stop all games and return to the dashboard before switching. Matching add-ons and updates are included by title ID.</p><form method=\"post\" action=\"/control\"><input type=\"hidden\" name=\"csrf\" value=\"").Append(csrf).Append("\"><div class=\"tools\" id=\"tools\" hidden><label for=\"filter\">Search games</label> <input type=\"search\" id=\"filter\" autocomplete=\"off\"> <fieldset><legend>")
-            .Append(library.AutoLibrary ? "Configured library" : "Show games (last saved selection)")
-            .Append("</legend><label><input type=\"radio\" name=\"mount-filter\" value=\"all\" checked> All</label> <label><input type=\"radio\" name=\"mount-filter\" value=\"mounted\"> ")
-            .Append(library.AutoLibrary ? "Active" : "Mounted")
-            .Append("</label> <label><input type=\"radio\" name=\"mount-filter\" value=\"unmounted\"> ")
-            .Append(library.AutoLibrary ? "With conflicts" : "Not mounted")
-            .Append("</label></fieldset> <fieldset><legend>View</legend><label><input type=\"radio\" name=\"view\" value=\"cards\" checked> Cards</label> <label><input type=\"radio\" name=\"view\" value=\"list\"> List</label></fieldset></div><fieldset><legend>Games</legend><div class=\"games\" id=\"games\"");
-        if (library.AutoLibrary) html.Append(" data-auto=\"true\"");
-        html.Append(">");
+        html.Append("<p>Stop all games and return to the dashboard before switching. Matching add-ons and updates are included by title ID.</p><form method=\"post\" action=\"/control\"><input type=\"hidden\" name=\"csrf\" value=\"").Append(csrf).Append("\"><div class=\"tools\" id=\"tools\" hidden><label for=\"filter\">Search games</label> <input type=\"search\" id=\"filter\" autocomplete=\"off\"> <fieldset><legend>Configured library")
+            .Append("</legend><label><input type=\"radio\" name=\"mount-filter\" value=\"all\" checked> All</label> <label><input type=\"radio\" name=\"mount-filter\" value=\"mounted\"> Active")
+            .Append("</label> <label><input type=\"radio\" name=\"mount-filter\" value=\"unmounted\"> With conflicts")
+            .Append("</label></fieldset> <fieldset><legend>View</legend><label><input type=\"radio\" name=\"view\" value=\"cards\" checked> Cards</label> <label><input type=\"radio\" name=\"view\" value=\"list\"> List</label></fieldset></div><fieldset><legend>Games</legend><div class=\"games\" id=\"games\">");
         foreach (var group in library.GameGroups)
         {
             var game = group.Versions.SelectMany(version => version.Discs).FirstOrDefault(disc => disc.HasIcon)
                 ?? group.Versions[0].Discs[0];
             bool mounted = group.Versions.Any(version => version.Discs.Any(disc => selected.Contains(disc.Id, StringComparer.Ordinal)));
             html.Append("<article class=\"game\" data-mounted=\"").Append(mounted ? "true" : "false").Append('"');
-            if (library.AutoLibrary)
-                html.Append(" data-conflict=\"").Append(group.Versions.Any(version =>
-                    !library.IsAutomaticallyIncluded(version.Id)) ? "true" : "false").Append('"');
+            html.Append(" data-conflict=\"").Append(group.Versions.Any(version =>
+                !library.IsAutomaticallyIncluded(version.Id)) ? "true" : "false").Append('"');
             html.Append(">");
             if (game.HasIcon)
                 html.Append("<img src=\"/control/icon/").Append(Escape(game.Id)).Append("\" alt=\"\" width=\"64\" height=\"64\" loading=\"lazy\">");
-            if (library.AutoLibrary)
+            html.Append("<p class=\"title\">").Append(Escape(group.Title)).Append("</p>");
+            foreach (var version in group.Versions)
             {
-                html.Append("<p class=\"title\">").Append(Escape(group.Title)).Append("</p>");
-                foreach (var version in group.Versions)
+                if (library.IsAutomaticallyIncluded(version.Id))
                 {
-                    if (library.IsAutomaticallyIncluded(version.Id))
-                    {
-                        html.Append("<p>Automatically included</p>");
-                        foreach (var disc in version.Discs)
-                            html.Append("<p class=\"source\">").Append(Escape(disc.Source)).Append("</p>");
-                    }
-                    else
-                    {
-                        html.Append("<label class=\"choice\" for=\"game-").Append(Escape(version.Id))
-                            .Append("\"><input type=\"checkbox\" id=\"game-").Append(Escape(version.Id))
-                            .Append("\" name=\"game\" value=\"").Append(Escape(version.Id)).Append('"');
-                        if (version.Discs.Any(disc => selected.Contains(disc.Id, StringComparer.Ordinal))) html.Append(" checked");
-                        html.Append("><span>Include conflicting version: ")
-                            .Append(Escape(string.Join(" + ", version.Discs.Select(disc => $"{disc.Title} — {disc.Source}"))))
-                            .Append("</span></label>");
-                    }
-                    if (version.Ambiguous)
-                        html.Append("<p>Disc set could not be matched automatically; only the listed disc is included.</p>");
-                    if (version.MissingDiscs > 0)
-                        html.Append("<p>Missing discs: ").Append(version.MissingDiscs).Append("</p>");
+                    html.Append("<p>Automatically included</p>");
+                    foreach (var disc in version.Discs)
+                        html.Append("<p class=\"source\">").Append(Escape(disc.Source)).Append("</p>");
                 }
-            }
-            else if (group.Versions.Count == 1)
-            {
-                var version = group.Versions[0];
-                if (library.AutoLibrary && !version.Ambiguous && version.MissingDiscs == 0)
-                    html.Append("<p class=\"title\">").Append(Escape(group.Title)).Append("</p><p>Automatically included</p>");
                 else
                 {
-                    html.Append("<label class=\"choice\" for=\"game-").Append(Escape(game.Id))
-                        .Append("\"><input type=\"checkbox\" id=\"game-").Append(Escape(game.Id))
+                    html.Append("<label class=\"choice\" for=\"game-").Append(Escape(version.Id))
+                        .Append("\"><input type=\"checkbox\" id=\"game-").Append(Escape(version.Id))
                         .Append("\" name=\"game\" value=\"").Append(Escape(version.Id)).Append('"');
                     if (version.Discs.Any(disc => selected.Contains(disc.Id, StringComparer.Ordinal))) html.Append(" checked");
-                    html.Append("><span class=\"title\">").Append(Escape(group.Title)).Append("</span></label>");
+                    html.Append("><span>Include conflicting version: ")
+                        .Append(Escape(string.Join(" + ", version.Discs.Select(disc => $"{disc.Title} — {disc.Source}"))))
+                        .Append("</span></label>");
                 }
-                if (version.Discs.Count > 1)
-                    html.Append("<p>").Append(version.Discs.Count).Append(" playable discs included</p>");
                 if (version.Ambiguous)
-                    html.Append("<p>Disc set could not be matched automatically; this selection contains only the listed disc.</p>");
+                    html.Append("<p>Disc set could not be matched automatically; only the listed disc is included.</p>");
                 if (version.MissingDiscs > 0)
                     html.Append("<p>Missing discs: ").Append(version.MissingDiscs).Append("</p>");
-            }
-            else
-            {
-                html.Append("<label class=\"title\" for=\"game-").Append(Escape(game.Id)).Append("\">")
-                    .Append(Escape(group.Title)).Append("</label><select id=\"game-").Append(Escape(game.Id))
-                    .Append("\" name=\"game\"><option value=\"\">")
-                    .Append(library.AutoLibrary ? "Choose an active version (not exposed)" : "Not selected").Append("</option>");
-                bool conflict = savedConflicts.Contains(group);
-                foreach (var version in group.Versions)
-                {
-                    html.Append("<option value=\"").Append(Escape(version.Id)).Append('"');
-                    if (!conflict && version.Discs.Any(disc => selected.Contains(disc.Id, StringComparer.Ordinal)))
-                        html.Append(" selected");
-                    html.Append(">");
-                    html.Append(Escape(string.Join(" + ", version.Discs.Select(disc => $"{disc.Title} — {disc.Source}"))));
-                    if (version.Ambiguous) html.Append(" (disc set unconfirmed)");
-                    if (version.MissingDiscs > 0) html.Append(" (missing ").Append(version.MissingDiscs).Append(" disc(s))");
-                    html.Append("</option>");
-                }
-                html.Append("</select>");
             }
             html.Append("<p class=\"facts\">").Append(Escape(game.Platform)).Append(" · ").Append(Escape(game.TitleId));
             if (group.Versions.Count == 1) html.Append(" · ").Append(Escape(game.Kind.ToUpperInvariant()));
@@ -412,13 +344,9 @@ public sealed class ServerControl
                     html.Append("<li>").Append(Escape(content.Name)).Append(" — ").Append(Escape(content.Source)).Append("</li>");
                 html.Append("</ul></details>");
             }
-            if (!library.AutoLibrary && group.Versions.Count == 1)
-                foreach (var disc in group.Versions[0].Discs)
-                    html.Append("<p class=\"source\">").Append(Escape(disc.Source)).Append("</p>");
             html.Append("</article>");
         }
-        html.Append("</div></fieldset><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> I have stopped using the USB drive.</label><br><button type=\"submit\" name=\"action\" value=\"apply\">")
-            .Append(library.AutoLibrary ? "Apply active versions" : "Apply selection")
+        html.Append("</div></fieldset><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> I have stopped using the USB drive.</label><br><button type=\"submit\" name=\"action\" value=\"apply\">Apply active versions")
             .Append("</button></form><h2>Pi status</h2><pre>").Append(Escape(status)).Append("</pre></main><script nonce=\"").Append(nonce).Append("\">").Append(Script).Append("</script></body></html>");
         response.ContentType = "text/html; charset=utf-8";
         await response.WriteAsync(html.ToString());
@@ -456,7 +384,6 @@ public sealed class ServerControl
         .game[hidden] { display: none; } .game img { float: right; object-fit: contain; margin: .25rem; }
         .choice { display: flex; align-items: baseline; gap: .5rem; min-height: 2rem; }
         .title { font-weight: 700; } .facts, .source { font-size: .85rem; } .source { opacity: .8; }
-        .game select { display: block; max-width: 100%; font: inherit; }
         pre { white-space: pre-wrap; overflow-wrap: anywhere; }
         """;
 
@@ -470,7 +397,7 @@ public sealed class ServerControl
             const mountFilter = document.querySelector('input[name="mount-filter"]:checked').value;
             for (const game of games.children) {
                 const mounted = game.dataset.mounted === 'true';
-                const unmounted = games.dataset.auto === 'true' ? game.dataset.conflict === 'true' : !mounted;
+                const unmounted = game.dataset.conflict === 'true';
                 game.hidden = !game.textContent.toLocaleLowerCase().includes(query) ||
                     (mountFilter === 'mounted' && !mounted) ||
                     (mountFilter === 'unmounted' && !unmounted);

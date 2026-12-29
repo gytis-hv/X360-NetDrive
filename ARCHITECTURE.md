@@ -31,47 +31,31 @@ USB visibility does not prove that a launcher can run every title.
 ## Host server
 
 The required .NET server, **X360 Net Server**, indexes one ISO or a library
-of ISOs at startup. It builds an in-memory
-virtual file tree backed by reads from the original ISOs, rather than making
-a complete extracted copy. The default game layout and collision rules are
-specified in [FRD.md](FRD.md#x360-net-server-iso-folder-layout). The server
-reports excluded files and warnings and uses a library snapshot identifier.
-Changes to the library currently require a server restart and Pi reconnect.
-The same ISO scan recognizes original Xbox XDVDFS images via `default.xbe` and
-projects them under `Games/Original/`, using the XBE certificate title and ID.
-Xbox 360 ISOs continue to use `Games/ISOs/` by default. Experimental GOD generation
-supports both Xbox 360 (`00007000`) and original Xbox (`00005000`) images;
-detecting or generating a package does not establish launchability.
+of ISOs at startup and projects them as GOD packages backed by the original
+files. It builds a virtual file tree rather than making a complete extracted
+copy. Xbox 360 projections use content type `00007000`; original Xbox XDVDFS
+images use `00005000`. Extracted `Games/` views are not exported. The server
+reports exclusions and warnings and assigns a library snapshot identifier.
+Changes to the library require a server restart and Pi reconnect. Detecting or
+generating a package does not establish launchability.
 
 An optional `--god-root` is scanned for existing GOD header and `.data`
 pairs. The server validates SVOD metadata, consecutive parts, declared count
 and total size, and merges their unchanged file-backed nodes into
 `Content/0000000000000000/<TitleID>/<ContentType>/`. It reports malformed
 or duplicate packages; it does not verify digital signatures, hashes or licenses.
-Header and part identities participate in the snapshot. ISO-derived GOD
-generation via `--god true` is separate and takes precedence on path collision
-outside automatic-library mode.
+Header and part identities participate in the snapshot.
 The same scan imports standalone STFS content, including arcade games, add-ons
 and title updates, into their native content type directories. `--library-root`
 uses one source directory for both ISO and content scans. Package presence does
-not prove licensing or launch compatibility. Valid ISO and content items are
-ordered by relative source path and split into up to seven volumes. Each
-successive volume has a 64 MiB lower capacity limit. This multi-volume
-export is a server capability; the Pi agent uses selection mode instead. The
-server fails if a single item cannot fit its assigned volume or the volume limit is exceeded. Packages
-and ISO-derived views are kept whole. FAT32 still
-limits each file to 4,294,967,295 bytes.
+not prove licensing or launch compatibility. The automatic default and each
+chosen version set must fit one FAT32 disk; each file is limited to
+4,294,967,295 bytes. A catalog and selection API create immutable snapshots,
+including imported content matching selected nonzero title IDs. Existing
+snapshots remain readable until shutdown, subject to 128 distinct selections
+per run.
 
-In optional `--selection-only true` mode, the server indexes the full library
-but initially exports an empty disk. A catalog lists selectable ISO, GOD,
-arcade and demo items; a requested selection creates a separate immutable
-one-volume snapshot, including other imported content with matching nonzero
-title IDs. Existing snapshots remain readable until server shutdown, subject
-to a limit of 128 distinct selections per run. Selection mode avoids the
-seven-volume limit for the full catalog, but each selected snapshot must fit
-one FAT32 disk.
-
-Opt-in `--auto-library true` uses GOD-only projections and automatically includes
+The automatic library includes
 versions with distinct package paths, including incomplete and unconfirmed sets
 with warnings. The UI chooses among path-conflicting versions;
 an empty explicit selection means automatic defaults, not unmount. Independent
@@ -87,7 +71,9 @@ Automatic mode retains source-fingerprinted hash indexes with SHA-256 integrity
 footers, publishing each through a unique staging file and final rename. Cache
 reuse verifies the index, not the source payload; source files must remain
 immutable while exported. Initial indexing reads all ISO game partitions and
-needs roughly 0.49% additional storage. Other modes retain ephemeral caches.
+needs roughly 0.49% additional storage. Each restart still opens sources for
+metadata and reads the cached indexes to verify their checksums, so a warm
+startup can take time even when no full ISO rehash is needed.
 Invalid caches are reported as source exclusions and must be rebuilt explicitly.
 
 The server exposes:
@@ -97,26 +83,22 @@ The server exposes:
 | `/health` | Readiness and indexing counts. |
 | `/` | JSON manifest with the snapshot disk path, games, exclusions, and warnings. |
 | `/exports/<snapshot>/disk` | Read-only, range-addressable virtual MBR/FAT32 disk; geometry is declared in the manifest. |
-| `/exports/<snapshot>/disk-<n>` | A numbered disk in a multi-volume library; listed in the manifest's `disks` array. |
-| `/catalog` | Selectable games in selection-only mode. |
-| `/selections` | Creates or reuses a read-only selected snapshot in selection-only mode. |
+| `/catalog` | Games, automatic defaults, and version groups. |
+| `/selections` | Creates or reuses a read-only chosen-version snapshot. |
 
 The disk is generated on demand from the same virtual tree: the server
 constructs partition and FAT metadata and maps data extents to virtual files.
-The normal manifest declares `sectorBytes: 512`. Standalone `--god-only true`
-omits extracted game folders and optionally accepts `--sector-bytes 4096`
-for an experimental 16 TiB-minus-one-sector ceiling with 64 KiB clusters.
+The manifest declares `sectorBytes: 4096`, with an experimental
+16 TiB-minus-one-sector ceiling and 64 KiB clusters. Other sector geometries
+and the old `--sector-bytes` option are rejected.
 Filesystem overhead reduces usable capacity. Synthetic files were read on a
 modified Xbox at up to 15.998 TiB; game launches above 4 TiB remain unverified.
 Capacity planning,
 disk metadata and manifest geometry agree; the geometry participates in the
-snapshot identity. Automatic-library mode defaults to this 4K GOD-only geometry
-and uses the regular selection/control path; legacy selections remain 512-byte.
-See [automatic-library setup](SETUP.md#automatic-god-library) and
-[the standalone experiment](SETUP.md#standalone-god--4k-hardware-experiment).
+snapshot identity. See [automatic-library setup](SETUP.md#automatic-god-library).
 Its FAT volume ID is derived from the snapshot; this ID is not proven to be
-the Aurora device ID. Experimental GOD/SVOD projection and its cache are
-optional and do not establish launcher compatibility.
+the Aurora device ID. Experimental GOD/SVOD projection and its cache do not
+establish launcher compatibility.
 
 Implementation: [Program.cs](server/src/X360NetDrive.Server/Program.cs),
 [IsoLibrary.cs](server/src/X360NetDrive.Server/Library/IsoLibrary.cs),
@@ -130,8 +112,8 @@ and [Fat32Disk.cs](server/src/X360NetDrive.Server/Fat/Fat32Disk.cs).
 
 The agent requests the selected snapshot from the server and checks its
 same-origin URL, read-only flag, logical sector size and aligned size before connecting.
-It accepts 512-byte disks up to 2 TiB minus one sector, or 4096-byte disks up to
-16 TiB minus one sector only when the manifest declares a GOD-only export.
+It accepts only 4096-byte disks up to 16 TiB minus one sector when the
+manifest declares a GOD-only export; older 512-byte manifests are rejected.
 It supports one selection-mode disk, not card-configured or multi-volume
 sources.
 
@@ -145,10 +127,9 @@ rather than the Pi, constructs its FAT32 layout.
 
 For the server disk, the bridge first starts a raw NBD export. The
 `x360-nbd-size.py` helper negotiates with that export and rejects an empty,
-source not aligned to the selected logical sector size, or an oversized source. A
+unaligned, or oversized source. A
 second `nbdkit` instance uses the NBD plugin and truncate filter to present
-2,199,023,255,040 bytes (2 TiB minus one sector) for 512-byte mode, or
-4,398,046,507,008 bytes for 4K GOD-only sources that fit. Larger 4K sources
+4,398,046,507,008 bytes for 4K sources that fit. Larger sources
 use 17,592,186,040,320 bytes. Reads beyond the source return zeroes; the
 original partition and filesystem are not expanded.
 The source is not truncated to fit. A 4 KiB-sector test disk allowed Xbox
@@ -159,8 +140,8 @@ files near 16 TiB, but original Xbox gameplay and game launches above 4 TiB
 remain unverified. The near-16 TiB probe scanned roughly 2 GiB of FAT metadata
 over Wi-Fi before it became available.
 
-`nbd-client` connects the padded export to `/dev/nbd0` using the selected logical
-sector size, and the bridge uses
+`nbd-client` connects the padded export to `/dev/nbd0` using 4096-byte logical
+sectors, and the bridge uses
 `g_mass_storage` for one read-only mass-storage interface. Its USB
 serial comes from the Pi's device-tree serial; vendor,
 product, and manufacturer fields are currently fixed in the script. The USB
@@ -207,10 +188,8 @@ a source remains selected. This disconnects the Xbox drive. A failure after
 the stop can leave USB detached or a saved selection not yet active; service
 status and logs must be checked. A successful unmount request clears the Pi's
 saved selection; the server retains its saved choice if the separate unmount
-action is used. The current page exposes only Apply: in normal mode applying
-an empty selection unmounts and also saves an empty server selection. In
-automatic mode an empty choice list applies defaults, so the page does not
-provide an unmount action.
+action is used. The current page exposes only Apply: an empty choice list
+applies automatic defaults, so the page does not provide an unmount action.
 
 Implementation: [main.go](rpi/control/main.go),
 [selection.go](rpi/control/selection.go), and the

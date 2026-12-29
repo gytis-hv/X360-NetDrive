@@ -80,13 +80,10 @@ fi
             capture_output=True, text=True, timeout=10,
         )
 
-    def source(self, url, sector_bytes=512):
+    def source(self, url):
         state = self.root / "state"
         state.mkdir(exist_ok=True)
-        config = f"DISK_URL='{url}'\n"
-        if sector_bytes == 4096:
-            config += "SECTOR_BYTES=4096\n"
-        (state / "source.conf").write_text(config)
+        (state / "source.conf").write_text(f"DISK_URL='{url}'\nSECTOR_BYTES=4096\n")
         return state
 
     def test_wifi_connects_without_loading_usb(self):
@@ -124,7 +121,7 @@ fi
         self.assertFalse(any(line.startswith(("curl ", "nbdkit ", "nbd-client ", "modprobe "))
                              for line in self.calls.read_text().splitlines()))
 
-    def test_selected_disk_is_size_checked_before_one_read_only_source(self):
+    def test_four_kibibyte_source_is_size_checked_before_read_only_usb(self):
         state = self.source("http://server.test/exports/id/disk")
         result = self.run_action("--source-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -135,16 +132,17 @@ fi
                       "protocols=http,https timeout=30 tcp-keepalive=true tcp-nodelay=true", calls)
         size = next(line for line in calls if line.startswith("nbd-size "))
         self.assertIn(raw, size)
-        self.assertIn("2199023255040", size)
-        self.assertIn("--sector-bytes 512", size)
-        padded = f"nbdkit --filter=truncate -U {padded_socket} nbd socket={raw} truncate=2199023255040"
+        self.assertIn(str(MAX_DISK_BYTES_4K), size)
+        self.assertNotIn("--sector-bytes", size)
+        padded = f"nbdkit --filter=truncate -U {padded_socket} nbd socket={raw} truncate={USB_DISK_BYTES_4K}"
         self.assertLess(calls.index(size), calls.index(padded))
-        self.assertLess(calls.index(padded), calls.index(f"nbd-client -unix {padded_socket} /dev/nbd0 -b 512"))
+        self.assertLess(calls.index(padded), calls.index(f"nbd-client -unix {padded_socket} /dev/nbd0 -b 4096"))
         self.assertEqual((state / "devices").read_text(), "/dev/nbd0\n")
         self.assertFalse(any("g_mass_storage" in line for line in calls))
+        self.assertNotIn(f"nbd-client -unix {padded_socket} /dev/nbd0 -b 512", calls)
 
-    def test_four_kibibyte_source_uses_sector_capacity_and_nbd_block_size(self):
-        state = self.source("http://server.test/exports/id/disk", sector_bytes=4096)
+    def test_four_kibibyte_source_pads_four_tib_minus_four_kib(self):
+        state = self.source("http://server.test/exports/id/disk")
         self.env["NBD_SOURCE_BYTES"] = str(USB_DISK_BYTES_4K)
         result = self.run_action("--source-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -154,7 +152,7 @@ fi
         size = next(line for line in calls if line.startswith("nbd-size "))
         self.assertIn(raw, size)
         self.assertIn(str(MAX_DISK_BYTES_4K), size)
-        self.assertIn("--sector-bytes 4096", size)
+        self.assertNotIn("--sector-bytes", size)
         padded = (
             f"nbdkit --filter=truncate -U {padded_socket} nbd socket={raw} "
             f"truncate={USB_DISK_BYTES_4K}"
@@ -169,7 +167,7 @@ fi
         self.assertNotIn(f"nbd-client -unix {padded_socket} /dev/nbd0 -b 512", calls)
 
     def test_four_kibibyte_source_above_four_tib_uses_expanded_padding(self):
-        state = self.source("http://server.test/exports/id/disk", sector_bytes=4096)
+        state = self.source("http://server.test/exports/id/disk")
         self.env["NBD_SOURCE_BYTES"] = str(USB_DISK_BYTES_4K + 4096)
         result = self.run_action("--source-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -183,25 +181,12 @@ fi
         )
 
         self.assertIn(str(MAX_DISK_BYTES_4K), size)
-        self.assertIn("--sector-bytes 4096", size)
+        self.assertNotIn("--sector-bytes", size)
         self.assertLess(calls.index(size), calls.index(padded))
         self.assertLess(
             calls.index(padded),
             calls.index(f"nbd-client -unix {padded_socket} /dev/nbd0 -b 4096"),
         )
-
-    def test_unknown_sector_geometry_fails_before_network_or_nbd_changes(self):
-        state = self.source("http://server.test/exports/id/disk")
-        (state / "source.conf").write_text(
-            "DISK_URL='http://server.test/exports/id/disk'\nSECTOR_BYTES=1024\n"
-        )
-        result = self.run_action("--source-only")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unsupported logical sector size: 1024", result.stderr)
-        calls = self.calls.read_text().splitlines()
-        self.assertFalse(any(line.startswith(("curl ", "nbdkit ", "nbd-client ", "modprobe "))
-                             for line in calls))
-        self.assertFalse((state / "devices").exists())
 
     def test_size_check_failure_prevents_padding_and_usb_connection(self):
         self.source("http://server.test/exports/id/disk")
@@ -210,6 +195,35 @@ fi
         self.assertEqual(result.returncode, 42)
         calls = self.calls.read_text().splitlines()
         self.assertFalse(any("filter=truncate" in line or line.startswith("nbd-client ") for line in calls))
+
+    def test_legacy_or_missing_sector_geometry_is_rejected_before_network_changes(self):
+        for content in (
+            "DISK_URL='http://server.test/exports/id/disk'\n",
+            "DISK_URL='http://server.test/exports/id/disk'\nSECTOR_BYTES=512\n",
+            "DISK_URL='http://server.test/exports/id/disk'\nSECTOR_BYTES=1024\n",
+        ):
+            with self.subTest(content=content):
+                state = self.source("")
+                (state / "source.conf").write_text(content)
+                result = self.run_action("--source-only")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("only 4096-byte sectors are supported", result.stderr)
+                calls = self.calls.read_text().splitlines()
+                self.assertFalse(any(line.startswith(("curl ", "nbdkit ", "nbd-client ", "modprobe "))
+                                     for line in calls))
+
+    def test_inherited_sector_value_does_not_mask_missing_source_geometry(self):
+        state = self.source("")
+        (state / "source.conf").write_text(
+            "DISK_URL='http://server.test/exports/id/disk'\n"
+        )
+        self.env["SECTOR_BYTES"] = "4096"
+        result = self.run_action("--source-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only 4096-byte sectors are supported", result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertFalse(any(line.startswith(("curl ", "nbdkit ", "nbd-client ", "modprobe "))
+                             for line in calls))
 
     def test_usb_attach_requires_single_source_and_is_read_only(self):
         result = self.run_action("--usb-attach")

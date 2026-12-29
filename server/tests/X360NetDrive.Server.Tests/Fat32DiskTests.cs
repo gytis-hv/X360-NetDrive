@@ -7,9 +7,9 @@ namespace X360NetDrive.Server.Tests;
 
 public sealed class Fat32DiskTests
 {
-    private const int SectorSize = 512;
+    private const int SectorSize = 4096;
     private const int PartitionStart = 2048;
-    private const int ClusterSize = SectorSize * 64;
+    private const int ClusterSize = SectorSize * 16;
     private static readonly DateTimeOffset Modified =
         new(2022, 8, 9, 10, 11, 12, TimeSpan.Zero);
 
@@ -30,7 +30,7 @@ public sealed class Fat32DiskTests
         Assert.Equal(disk.Length, ((long)PartitionStart + partitionSectors) * SectorSize);
         Assert.Equal(new byte[] { 0xEB, 0x58, 0x90 }, boot[..3]);
         Assert.Equal((ushort)SectorSize, ReadUInt16(boot, 11));
-        Assert.Equal((byte)64, boot[13]);
+        Assert.Equal((byte)16, boot[13]);
         Assert.Equal((ushort)32, ReadUInt16(boot, 14));
         Assert.Equal((byte)2, boot[16]);
         Assert.Equal((uint)PartitionStart, ReadUInt32(boot, 28));
@@ -58,7 +58,7 @@ public sealed class Fat32DiskTests
         var boot = await ReadAsync(disk, (long)PartitionStart * SectorSize, SectorSize);
         var totalSectors = ReadUInt32(boot, 32);
         var fatSectors = ReadUInt32(boot, 36);
-        var clusterCount = (totalSectors - 32 - 2 * fatSectors) / 64;
+        var clusterCount = (totalSectors - 32 - 2 * fatSectors) / 16;
         var fatStart = (long)(PartitionStart + 32) * SectorSize;
         var fatLength = checked((int)(fatSectors * SectorSize));
         var firstFat = await ReadAsync(disk, fatStart, fatLength);
@@ -202,25 +202,6 @@ public sealed class Fat32DiskTests
     }
 
     [Fact]
-    public async Task Fat32Disk_ReadsFileNearTwoTiBCapacity()
-    {
-        var root = new VirtualDirectory("", Modified);
-        for (var index = 0; index < 511; index++)
-            root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
-        var expected = Encoding.ASCII.GetBytes("Near two TiB");
-        root.Add(new MemoryVirtualFile("ZZZ.TXT", expected, Modified));
-        var disk = new Fat32Disk(root);
-        var layout = await ReadLayoutAsync(disk);
-        var entries = ParseDirectory(await ReadClusterAsync(disk, layout, layout.RootCluster));
-        var file = Assert.Single(entries, entry => entry.Name == "ZZZ.TXT");
-        var offset = ClusterOffset(layout, file.Cluster);
-
-        Assert.InRange(offset, Fat32Disk.MaximumDiskBytes - 5L * 1024 * 1024 * 1024, Fat32Disk.MaximumDiskBytes);
-        Assert.Equal(expected, await ReadAsync(disk, offset, expected.Length));
-        Assert.Equal(0x0FFFFFFFu, await ReadFatEntryAsync(disk, layout, file.Cluster) & 0x0FFFFFFF);
-    }
-
-    [Fact]
     public async Task Fat32Disk_UsesFourKilobyteGeometryAndReadsPayloadNearSixteenTiB()
     {
         const int sectorBytes = 4096;
@@ -233,7 +214,7 @@ public sealed class Fat32DiskTests
         var expected = Encoding.ASCII.GetBytes("4K data near 16 TiB");
         root.Add(new MemoryVirtualFile("ZZZ.TXT", expected, Modified));
 
-        var disk = new Fat32Disk(root, sectorBytes: sectorBytes);
+        var disk = new Fat32Disk(root);
         var mbr = await ReadAsync(disk, 0, sectorBytes);
         var partitionEntry = 446;
         var partitionSectors = ReadUInt32(mbr, partitionEntry + 12);
@@ -249,7 +230,7 @@ public sealed class Fat32DiskTests
         var file = Assert.Single(entries, entry => entry.Name == "ZZZ.TXT");
         var payloadOffset = dataStart + ((long)file.Cluster - 2) * clusterBytes;
         var fileFat = await ReadAsync(disk, fatStart + file.Cluster * 4L, 4);
-        var maximumDiskBytes = Fat32Disk.GetMaximumDiskBytes(sectorBytes);
+        var maximumDiskBytes = Fat32Disk.MaximumDiskBytes;
 
         Assert.Equal(sectorBytes, disk.SectorBytes);
         Assert.Equal(16L * 1024 * 1024 * 1024 * 1024 - sectorBytes, maximumDiskBytes);
@@ -269,17 +250,6 @@ public sealed class Fat32DiskTests
         Assert.Equal(0x0FFFFFFFu, ReadUInt32(fileFat, 0) & 0x0FFFFFFF);
     }
 
-    [Theory]
-    [InlineData(1024)]
-    [InlineData(2048)]
-    public void Fat32Disk_RejectsUnsupportedSectorGeometry(int sectorBytes)
-    {
-        var root = new VirtualDirectory("", Modified);
-
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new Fat32Disk(root, sectorBytes: sectorBytes));
-    }
-
     [Fact]
     public void Fat32Disk_RejectsFourKilobyteVolumeWhenFatOverheadExceedsAddressCeiling()
     {
@@ -292,21 +262,27 @@ public sealed class Fat32DiskTests
         root.Add(new LengthOnlyVirtualFile("G4095.BIN", 63_467L * clusterBytes));
 
         var error = Assert.Throws<Fat32CapacityException>(() =>
-            new Fat32Disk(root, sectorBytes: 4096));
+            new Fat32Disk(root));
 
         Assert.Contains("capacity", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void Fat32Disk_RejectsLibraryBeyondTwoTiBCapacity()
+    public async Task Fat32Disk_AcceptsLastClusterThatFitsUnderSixteenTiB()
     {
         var root = new VirtualDirectory("", Modified);
-        for (var index = 0; index < 511; index++)
+        for (var index = 0; index < 4095; index++)
             root.Add(new LengthOnlyVirtualFile($"F{index:D4}.BIN", uint.MaxValue));
-        Assert.True(new Fat32Disk(root).Length < Fat32Disk.MaximumDiskBytes);
-        root.Add(new LengthOnlyVirtualFile("F0511.BIN", uint.MaxValue));
-        var error = Assert.Throws<Fat32CapacityException>(() => new Fat32Disk(root));
-        Assert.Contains("capacity", error.Message);
+        root.Add(new LengthOnlyVirtualFile("G4095.BIN", 30_590L * ClusterSize));
+
+        var disk = new Fat32Disk(root);
+
+        Assert.Equal(Fat32Disk.MaximumDiskBytes - 15L * SectorSize, disk.Length);
+        var tail = new byte[SectorSize + 1];
+        Assert.Equal(SectorSize, await disk.ReadAsync(disk.Length - SectorSize, tail));
+        Assert.Equal(0, await disk.ReadAsync(disk.Length, tail));
+        root.Add(new LengthOnlyVirtualFile("H4096.BIN", 1));
+        Assert.Throws<Fat32CapacityException>(() => new Fat32Disk(root));
     }
 
     [Theory]

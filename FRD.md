@@ -38,55 +38,32 @@ Source code and built releases are to be available on GitHub.
   the ISO library require restarting the server and reconnecting the Pi.
   Dynamic updates are a future requirement; their behavior and safety while
   the drive is in use remain to be defined.
-- **FR-10:** ISO contents are presented as files, not as an emulated physical
-  disc. GOD/SVOD projection is experimental.
+- **FR-10:** ISOs are exposed as experimental GOD/SVOD packages, not as an
+  emulated physical disc or extracted game folders.
 
 The existing HTTP manifest and range-addressed disk endpoint provide the
 current implementation of the server-to-Pi protocol. Generic WebDAV input
 is no longer supported by the current repository code.
 
-### X360 Net Server ISO folder layout
+### Library layout
 
-These are the current server's layout rules, included for review as product
-requirements.
-
-- **FR-31:** Scan the configured ISO library recursively, without following
-  symbolic links or junctions. Expose each supported Xbox 360 ISO's contents in its own
-  folder under `Games/ISOs/`.
-- **FR-32:** By default, name the folder using the embedded display title and
-  available metadata, in this order:
-  `Title [TitleID][Disc N of M][MediaID]`. IDs use eight uppercase hexadecimal
-  digits. Omit unavailable IDs; omit the disc group when its number or count is
-  unavailable or both are 1. Do not emit empty brackets.
-- **FR-33:** If the display title cannot be read, use the ISO filename without
-  its extension and report a warning. A user-specified title can override the
-  display title in single-ISO mode.
-- **FR-34:** Normalize folder titles for FAT compatibility: replace invalid
-  characters with underscores, limit the title component to 160 UTF-16 code
-  units without splitting a character, trim leading and trailing whitespace
-  and trailing periods, and use `Untitled` if nothing remains. Report a warning
-  when the title changes; do not modify the source ISO.
-- **FR-35:** Resolve folder-name collisions case-insensitively without merging
-  games. When a collision is found, number the first folder `(1)` and subsequent
-  folders `(2)`, `(3)`, and so on, and report a warning. Rebuilding an unchanged
-  library should produce the same paths; adding or removing a collision may
-  change existing paths.
-- **FR-36:** Offer the existing optional source-relative layout under `Games/`
-  for Xbox 360 ISOs instead of the default metadata-based layout.
-
-For example, `Games/ISOs/Example [12345678][Disc 1 of 2][ABCDEF01]/`
-contains that ISO's projected files, including its `default.xex` when present.
-The server presents the tree through the virtual FAT disk.
-
-- **FR-37:** Detect original Xbox XDVDFS ISOs in the same configured library
-  and expose their files under `Games/Original/`, using the title and title ID
-  from `default.xbe` where available. Experimental GOD projection also supports
-  these images using content type `00005000`; original Xbox GOD gameplay
-  and launch compatibility remain unverified.
+- **FR-31:** Scan the configured ISO library recursively without following
+  symbolic links or junctions. Project supported Xbox 360 ISOs into native
+  `Content/0000000000000000/<TitleID>/00007000/` packages.
+- **FR-32:** Automatically include versions with distinct package paths and
+  require a choice for conflicting paths.
+- **FR-33:** If the display title cannot be read, use the ISO filename and
+  report a warning. Allow a title override for a single ISO.
+- **FR-34:** Keep source ISOs unchanged and retain persistent projection indexes.
+- **FR-35:** Report excluded sources, duplicate packages and conflicts.
+- **FR-36:** Do not expose extracted `Games/ISOs/` or `Games/Original/` views.
+- **FR-37:** Detect original Xbox XDVDFS ISOs in the same library and project
+  them with content type `00005000`, using metadata from `default.xbe`.
+  Original Xbox GOD gameplay and launch compatibility remain unverified.
 - **FR-38:** Optionally scan a separate directory for existing SVOD GOD
   packages and expose their unchanged headers and data files under the native
   `Content/0000000000000000/<TitleID>/<ContentType>/` layout. Report invalid,
-  incomplete, and duplicate packages; support GOD-only and mixed libraries.
+  incomplete, and duplicate packages; support ISO and existing GOD sources.
   Import does not establish license validity or launch compatibility.
 - **FR-39:** Support one mixed library root containing ISO, GOD, and standalone
   STFS packages such as arcade games, add-ons, and title updates. Preserve native
@@ -95,9 +72,10 @@ The server presents the tree through the virtual FAT disk.
 
 ## 4. Server selection and USB control
 
-- **FR-11:** The server indexes the library and offers selectable games.
-- **FR-12:** Users can mount a selection, replacing the currently mounted
-  source. Matching content is included by title ID when available.
+- **FR-11:** The server indexes the library and includes non-conflicting games
+  automatically.
+- **FR-12:** Users can choose among conflicting versions and apply the library,
+  replacing the current source. Matching content is included by title ID when available.
 - **FR-13:** Users can unmount a source while retaining the server's selection.
 - **FR-14:** Users can reconnect the saved selection from the server page.
 - **FR-15:** Before a switch or detach, the page requires confirmation that
@@ -107,20 +85,16 @@ The server presents the tree through the virtual FAT disk.
 - **FR-17:** The page displays source and USB service status and errors.
   Service status alone is not proof that the Xbox sees the drive.
 
-FR-13 and FR-14 remain targets rather than dedicated UI actions. In normal
-selection mode, successfully applying an empty selection disconnects USB and
-clears both the Pi's saved selection and the server's saved game selection.
-Applying games again reconnects it. In automatic-library mode an empty choice
-list instead applies automatic defaults; the current page has no disconnect
+FR-13 and FR-14 remain targets rather than dedicated UI actions. An empty
+choice list applies automatic defaults; the current page has no disconnect
 button. See [setup](SETUP.md#server-controlled-selection) for operating details.
 
 ## 5. Disk capacity and identity
 
-- **FR-18:** Normal selection uses 512-byte logical sectors and advertises
-  2 TiB minus one sector. Experimental automatic GOD selection defaults to
-  4096-byte sectors and advertises either 4 TiB minus one sector or, for a
+- **FR-18:** Experimental automatic GOD selection uses 4096-byte
+  sectors and advertises either 4 TiB minus one sector or, for a
   larger source, 16 TiB minus one sector. Filesystem overhead reduces usable
-  capacity; a 512-byte fallback is available.
+  capacity. Other logical sector sizes are not supported.
 - **FR-19:** Smaller source disks are padded with zeroes. This does not enlarge
   their filesystem or usable free space. Oversized or non-sector-aligned
   sources are rejected rather than truncated. Each selected snapshot must fit
@@ -159,8 +133,9 @@ Server data authentication and HTTPS provisioning remain to be specified.
   successful build alone does not establish hardware compatibility.
 
 The [v0.5.0-alpha.1 prerelease](https://github.com/gytis-hv/X360-NetDrive/releases/tag/v0.5.0-alpha.1)
-provides a public Pi image, server builds, and checksums. Hardware results and
-remaining compatibility limits are described in [SETUP.md](SETUP.md).
+provides a public Pi image, server builds, and checksums, but predates the
+GOD-only, 4K-only server. Hardware results and remaining compatibility limits
+are described in [SETUP.md](SETUP.md).
 
 ## 8. Constraints and open decisions
 
