@@ -1,10 +1,75 @@
-using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using X360NetDrive.Server.Storage;
 
 namespace X360NetDrive.Server.God;
+
+/// <summary>
+/// Where the SVOD hash index lives and how it is built. The cache directory must be outside the
+/// repository and have space for roughly one 4 KiB hash table per 0xcc payload blocks, plus one per part.
+/// </summary>
+public sealed record SvodIndexOptions(string CacheDirectory)
+{
+    /// <summary>
+    /// Identifies the payload. With a key the index is kept and reused by later runs; without one it is
+    /// removed when the package is disposed.
+    /// </summary>
+    public string? CacheKey { get; init; }
+
+    /// <summary>
+    /// A caller-owned file with the same bytes as the partition, read only while the index is built
+    /// (typically a handle opened for sequential access).
+    /// </summary>
+    public VirtualFile? ScanPartition { get; init; }
+
+    /// <summary>
+    /// Held while an index is built (not while a saved one is loaded), so callers can keep
+    /// bandwidth-bound scans from running side by side.
+    /// </summary>
+    public SemaphoreSlim? BuildGate { get; init; }
+
+    /// <summary>
+    /// For profiling a scan without reading the image. When set and no saved index exists, nothing is scanned:
+    /// the package gets a placeholder index whose master hash is derived from this key (equal keys give equal
+    /// identities), and it must not be read from.
+    /// </summary>
+    public string? PlaceholderKey { get; init; }
+
+    /// <summary>Told when an index has to be built and how far the scan has come.</summary>
+    internal IIndexBuildObserver? Observer { get; init; }
+}
+
+/// <summary>Follows the building of one hash index: queued for the build gate, started, scanned in pieces, ended.</summary>
+internal interface IIndexBuildObserver
+{
+    /// <summary>No saved index exists: the partition of <paramref name="bytes"/> bytes will be read once the gate allows.</summary>
+    void Queued(long bytes);
+
+    /// <summary>The gate allowed it and reading began.</summary>
+    void Started();
+
+    /// <summary>Another <paramref name="bytes"/> bytes were read.</summary>
+    void Scanned(long bytes);
+
+    /// <summary>Over: the index was built, or it was not (another source saved it first, or the build failed).</summary>
+    void Ended(bool completed);
+}
+
+/// <summary>Where a package's hash index came from.</summary>
+internal enum IndexOrigin
+{
+    /// <summary>A saved index was found.</summary>
+    Saved,
+    /// <summary>The partition was read in full and hashed.</summary>
+    Built,
+    /// <summary>Nothing was read; see <see cref="SvodIndexOptions.PlaceholderKey"/>.</summary>
+    Placeholder
+}
+
+/// <summary>How a package got its index and what that cost: time spent waiting for the build gate, and scanning.</summary>
+internal readonly record struct IndexBuildInfo(IndexOrigin Origin, TimeSpan GateWait, TimeSpan Scan, long BytesScanned);
 
 /// <summary>
 /// An unsigned SVOD content tree. It is not a Microsoft-signed or licensed
@@ -14,14 +79,12 @@ namespace X360NetDrive.Server.God;
 public sealed class GodPackage : IDisposable
 {
     public const int MaxTitleCodeUnits = 63;
-    private const int BlockSize = 0x1000;
-    private const int BlocksPerGroup = 0xcc;
-    private const int GroupsPerPart = 0xcb;
-    private const int GroupBytes = BlocksPerGroup * BlockSize;
-    private const long PartBytes = (long)GroupsPerPart * GroupBytes;
-    private const int HeaderSize = 0xb000;
-    private readonly string cachePath;
+    private const int XdvdfsDescriptorOffset = 0x10000;
+    private const int SectorBytes = 0x800;
+    private static readonly byte[] XdvdfsMagic = "MICROSOFT*XBOX*MEDIA"u8.ToArray();
+
     private readonly bool keepCache;
+    private readonly SvodIndexFile index;
     private readonly object disposalLock = new();
     private bool disposed;
 
@@ -29,17 +92,25 @@ public sealed class GodPackage : IDisposable
     public string PackageRelativePath { get; }
     public string ContentIdentity { get; }
 
+    /// <summary>The hash index file backing this package.</summary>
+    internal string IndexPath { get; }
+
+    /// <summary>How the index was obtained.</summary>
+    internal IndexBuildInfo Build { get; }
+
     /// <summary>No signing or license generation is performed.</summary>
     public bool IsSigned => false;
 
-    private GodPackage(VirtualDirectory contentRoot, string packageRelativePath, string cachePath,
-        string contentIdentity, bool keepCache)
+    private GodPackage(VirtualDirectory contentRoot, string packageRelativePath, string indexPath,
+        string contentIdentity, bool keepCache, SvodIndexFile index, IndexBuildInfo build)
     {
         ContentRoot = contentRoot;
         PackageRelativePath = packageRelativePath;
-        this.cachePath = cachePath;
+        IndexPath = indexPath;
+        Build = build;
         ContentIdentity = contentIdentity;
         this.keepCache = keepCache;
+        this.index = index;
     }
 
     /// <summary>Removes ephemeral caches after reads stop; persistent caches and the caller-owned source remain.</summary>
@@ -49,354 +120,226 @@ public sealed class GodPackage : IDisposable
         {
             if (disposed)
                 return;
+            index.Dispose();
             if (!keepCache)
-                File.Delete(cachePath);
+                File.Delete(IndexPath);
             disposed = true;
         }
     }
 
-    public static Task<GodPackage> CreateAsync(
-        VirtualFile isoPartition, string titleName, uint titleId, uint mediaId,
-        string cacheDirectory, CancellationToken cancellationToken) =>
-        CreateAsync(isoPartition, titleName, titleId, mediaId, cacheDirectory,
-            version: 0, cancellationToken: cancellationToken);
-
     /// <summary>
-    /// Builds the hash index by scanning the complete partition; payload bytes
-    /// remain in the supplied virtual file. The cache directory must be outside
-    /// the repository and have space for approximately one 4 KiB hash table
-    /// per 0xcc payload blocks, plus one per data part.
-    /// An optional caller-owned scan partition must contain the same bytes and
-    /// is used only while building the index, never for subsequent payload reads.
+    /// Builds the hash index by scanning the complete partition; payload bytes remain in the supplied
+    /// virtual file. A saved persistent index is reused without scanning; its checksum is verified when
+    /// it is first read. A saved index that turns out to be damaged is removed and built again.
     /// </summary>
-    public static async Task<GodPackage> CreateAsync(
-        VirtualFile isoPartition, string titleName, uint titleId, uint mediaId,
-        string cacheDirectory, uint version = 0, uint baseVersion = 0,
-        byte discNumber = 1, byte discCount = 1, byte platform = 0, byte executableType = 0,
-        bool originalXbox = false, string? cacheKey = null, VirtualFile? scanPartition = null,
-        CancellationToken cancellationToken = default)
+    public static async Task<GodPackage> CreateAsync(VirtualFile isoPartition, GodMetadata metadata,
+        SvodIndexOptions index, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(isoPartition);
-        ArgumentException.ThrowIfNullOrWhiteSpace(titleName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cacheDirectory);
-        if (titleName.Contains('\0'))
-            throw new ArgumentException("Title cannot contain a null character.", nameof(titleName));
-        if ((discNumber == 0) != (discCount == 0) || discNumber > discCount)
-            throw new ArgumentOutOfRangeException(nameof(discNumber), "Invalid disc number or count.");
-        string headerTitle = titleName;
-        if (titleName.Length > MaxTitleCodeUnits)
-        {
-            int length = MaxTitleCodeUnits;
-            if (char.IsHighSurrogate(titleName[length - 1]) && char.IsLowSurrogate(titleName[length]))
-                length--;
-            headerTitle = titleName[..length];
-        }
-        if (isoPartition.Length < 0x10800 || isoPartition.Length % 0x800 != 0)
+        ArgumentNullException.ThrowIfNull(metadata);
+        ArgumentNullException.ThrowIfNull(index);
+        ArgumentException.ThrowIfNullOrWhiteSpace(metadata.Title);
+        ArgumentException.ThrowIfNullOrWhiteSpace(index.CacheDirectory);
+        if (metadata.Title.Contains('\0'))
+            throw new ArgumentException("Title cannot contain a null character.", nameof(metadata));
+        if ((metadata.DiscNumber == 0) != (metadata.DiscCount == 0) || metadata.DiscNumber > metadata.DiscCount)
+            throw new ArgumentOutOfRangeException(nameof(metadata), "Invalid disc number or count.");
+        if (isoPartition.Length < 0x10800 || isoPartition.Length % SectorBytes != 0)
             throw new InvalidDataException("The game partition must contain whole 2048-byte sectors.");
-        if (scanPartition is not null && scanPartition.Length != isoPartition.Length)
-            throw new ArgumentException("The scan partition must match the game partition length.", nameof(scanPartition));
-        var scanSource = scanPartition ?? isoPartition;
+        if (index.ScanPartition is not null && index.ScanPartition.Length != isoPartition.Length)
+            throw new ArgumentException("The scan partition must match the game partition length.", nameof(index));
+        await ValidateXdvdfsAsync(isoPartition, cancellationToken);
+        var geometry = SvodGeometry.For(isoPartition.Length);
+        var info = metadata with { Title = TruncateTitle(metadata.Title) };
 
-        var descriptor = new byte[0x800];
-        await isoPartition.ReadExactlyAsync(0x10000, descriptor, cancellationToken);
-        if (!descriptor.AsSpan(0, 20).SequenceEqual("MICROSOFT*XBOX*MEDIA"u8) ||
-            !descriptor.AsSpan(0x7ec, 20).SequenceEqual("MICROSOFT*XBOX*MEDIA"u8))
-            throw new InvalidDataException("Missing XDVDFS volume descriptor at partition offset 0x10000.");
-        long rootStart = (long)BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(20)) * 0x800;
-        long rootLength = BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(24));
-        if (rootLength == 0 || rootStart > isoPartition.Length || rootLength > isoPartition.Length - rootStart)
-            throw new InvalidDataException("XDVDFS root directory is outside the partition.");
+        Directory.CreateDirectory(index.CacheDirectory);
+        string directory = Path.GetFullPath(index.CacheDirectory);
+        string? persistentPath = PersistentPath(directory, index.CacheKey);
+        if (persistentPath is not null &&
+            await TryLoadAsync(isoPartition, info, geometry, persistentPath, default, cancellationToken) is { } saved)
+            return saved;
 
-        var blocks = (isoPartition.Length + BlockSize - 1) / BlockSize;
-        if (blocks > 0xffffff)
-            throw new NotSupportedException("The SVOD block count exceeds its 24-bit field.");
-        var partCount = checked((int)((isoPartition.Length + PartBytes - 1) / PartBytes));
-        if (partCount > 10000)
-            throw new NotSupportedException("More than 10000 SVOD data parts are not supported.");
-
-        Directory.CreateDirectory(cacheDirectory);
-        string? persistentPath = cacheKey is null ? null : Path.Combine(Path.GetFullPath(cacheDirectory),
-            $"svod-v1-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey)))}.hashes");
-        string cachePath = Path.Combine(Path.GetFullPath(cacheDirectory), $"svod-{Guid.NewGuid():N}.hashes");
-        var partOffsets = new long[partCount];
-        var partLengths = new long[partCount];
-        long hashBytes = 0;
-        long totalPartSize = 0;
-        for (int part = 0; part < partCount; part++)
+        string cachePath = Path.Combine(directory, $"svod-{Guid.NewGuid():N}.hashes");
+        if (index.PlaceholderKey is not null)
         {
-            long partSize = Math.Min(PartBytes, isoPartition.Length - part * PartBytes);
-            long groupCount = (partSize + GroupBytes - 1) / GroupBytes;
-            partOffsets[part] = hashBytes;
-            partLengths[part] = BlockSize + groupCount * BlockSize + partSize;
-            hashBytes += BlockSize + groupCount * BlockSize;
-            totalPartSize += partLengths[part];
+            // The file is never created, and removing it with the package is harmless.
+            byte[] placeholder = SHA1.HashData(Encoding.UTF8.GetBytes(index.PlaceholderKey));
+            return CreatePackage(isoPartition, info, geometry, placeholder, cachePath, persistent: false,
+                build: new IndexBuildInfo(IndexOrigin.Placeholder, TimeSpan.Zero, TimeSpan.Zero, 0));
         }
-        if (persistentPath is not null && File.Exists(persistentPath))
-        {
-            await using var saved = new FileStream(persistentPath, FileMode.Open, FileAccess.Read,
-                FileShare.Read, BlockSize, FileOptions.Asynchronous | FileOptions.RandomAccess);
-            if (saved.Length != hashBytes + 32)
-                throw new InvalidDataException($"Invalid GOD hash cache length; remove this cache to rebuild: {persistentPath}");
-            byte[] digest = await HashCacheAsync(saved, hashBytes, cancellationToken);
-            byte[] expected = new byte[32];
-            await saved.ReadExactlyAsync(expected, cancellationToken);
-            if (!CryptographicOperations.FixedTimeEquals(digest, expected))
-                throw new InvalidDataException($"Invalid GOD hash cache checksum; remove this cache to rebuild: {persistentPath}");
-            var master = new byte[BlockSize];
-            saved.Position = 0;
-            await saved.ReadExactlyAsync(master, cancellationToken);
-            return CreatePackage(SHA1.HashData(master), persistentPath, true);
-        }
-        byte[] firstMasterHash;
-        bool cacheCreated = false;
+        var observer = index.Observer;
+        observer?.Queued(isoPartition.Length);
+        var waiting = Stopwatch.StartNew();
         try
         {
-            await using (var cache = new FileStream(cachePath, FileMode.CreateNew, FileAccess.ReadWrite,
-                FileShare.Read, GroupBytes, FileOptions.Asynchronous | FileOptions.RandomAccess))
-            {
-                cacheCreated = true;
-                byte[] data = new byte[GroupBytes];
-                byte[] nextData = new byte[GroupBytes];
-                byte[] table = new byte[BlockSize];
-                long sourceOffset = 0;
-                await scanSource.ReadExactlyAsync(0, data.AsMemory(0, (int)Math.Min(GroupBytes, isoPartition.Length)),
-                    cancellationToken);
-                for (int part = 0; part < partCount; part++)
-                {
-                    var partSize = Math.Min(PartBytes, isoPartition.Length - sourceOffset);
-                    var groupCount = (int)((partSize + GroupBytes - 1) / GroupBytes);
-                    byte[] master = new byte[BlockSize];
-                    await cache.WriteAsync(master, cancellationToken);
-                    long remaining = partSize;
-                    for (int group = 0; group < groupCount; group++)
-                    {
-                        int count = (int)Math.Min(GroupBytes, remaining);
-                        int nextCount = (int)Math.Min(GroupBytes, isoPartition.Length - sourceOffset - count);
-                        Task nextRead = nextCount == 0 ? Task.CompletedTask :
-                            scanSource.ReadExactlyAsync(sourceOffset + count, nextData.AsMemory(0, nextCount),
-                                cancellationToken).AsTask();
-                        // Drain both operations before reusing buffers or cleaning up a failed cache.
-                        await Task.WhenAll(WriteGroupAsync(data.AsMemory(0, count), table,
-                            master.AsMemory(group * 20, 20), cache, cancellationToken), nextRead);
-                        (data, nextData) = (nextData, data);
-                        sourceOffset += count;
-                        remaining -= count;
-                    }
-                    long nextPosition = cache.Position;
-                    cache.Position = partOffsets[part];
-                    await cache.WriteAsync(master, cancellationToken);
-                    cache.Position = nextPosition;
-                }
-
-                // A full master has 203 hashes; the final slot links the next part.
-                byte[] nextHash = [];
-                for (int part = partCount - 1; part >= 0; part--)
-                {
-                    cache.Position = partOffsets[part];
-                    await cache.ReadExactlyAsync(table, cancellationToken);
-                    if (nextHash.Length != 0)
-                    {
-                        nextHash.CopyTo(table, GroupsPerPart * 20);
-                        cache.Position = partOffsets[part];
-                        await cache.WriteAsync(table, cancellationToken);
-                    }
-                    nextHash = SHA1.HashData(table);
-                }
-                firstMasterHash = nextHash;
-                if (persistentPath is not null)
-                {
-                    byte[] digest = await HashCacheAsync(cache, hashBytes, cancellationToken);
-                    await cache.WriteAsync(digest, cancellationToken);
-                }
-                await cache.FlushAsync(cancellationToken);
-            }
-            if (persistentPath is not null)
-                File.Move(cachePath, persistentPath);
-            return CreatePackage(firstMasterHash, persistentPath ?? cachePath, persistentPath is not null);
+            if (index.BuildGate is not null)
+                await index.BuildGate.WaitAsync(cancellationToken);
         }
         catch
         {
-            if (cacheCreated)
-            {
-                try { File.Delete(cachePath); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
+            observer?.Ended(false);
             throw;
         }
-
-        GodPackage CreatePackage(byte[] masterHash, string indexPath, bool persistent)
-        {
-            uint contentTypeId = originalXbox ? 0x5000u : 0x7000u;
-            byte[] header = MakeHeader(headerTitle, titleId, mediaId, version, baseVersion,
-                discNumber, discCount, platform, executableType, contentTypeId,
-                (int)blocks, partCount, totalPartSize, masterHash);
-            string title = titleId.ToString("X8");
-            string package = (originalXbox ? titleId : mediaId).ToString("X8");
-            string contentTypeName = contentTypeId.ToString("X8");
-            string relativePath = $"0000000000000000/{title}/{contentTypeName}/{package}";
-            var root = new VirtualDirectory("Content", isoPartition.LastModified);
-            var allUsers = new VirtualDirectory("0000000000000000", isoPartition.LastModified);
-            var titleDir = new VirtualDirectory(title, isoPartition.LastModified);
-            var contentType = new VirtualDirectory(contentTypeName, isoPartition.LastModified);
-            var partsDir = new VirtualDirectory(package + ".data", isoPartition.LastModified);
-            root.Add(allUsers);
-            allUsers.Add(titleDir);
-            titleDir.Add(contentType);
-            contentType.Add(new MemoryVirtualFile(package, header, isoPartition.LastModified));
-            contentType.Add(partsDir);
-            for (int part = 0; part < partCount; part++)
-                partsDir.Add(new SvodPart($"Data{part:D4}", isoPartition, indexPath,
-                    partOffsets[part], part * PartBytes, partLengths[part]));
-            return new GodPackage(root, relativePath, indexPath, ComputeContentIdentity(header), persistent);
-        }
-    }
-
-    private static async Task WriteGroupAsync(ReadOnlyMemory<byte> data, byte[] table,
-        Memory<byte> masterHash, FileStream cache, CancellationToken cancellationToken)
-    {
-        Array.Clear(table);
-        for (int offset = 0, hashOffset = 0; offset < data.Length; offset += BlockSize, hashOffset += 20)
-            SHA1.HashData(data.Span.Slice(offset, Math.Min(BlockSize, data.Length - offset)),
-                table.AsSpan(hashOffset, 20));
-        SHA1.HashData(table, masterHash.Span);
-        await cache.WriteAsync(table, cancellationToken);
-    }
-
-    internal static string ComputeContentIdentity(ReadOnlySpan<byte> header)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hash.AppendData(header.Slice(0x344, 4));
-        hash.AppendData(header.Slice(0x354, 20));
-        hash.AppendData(header.Slice(0x379, 0x24));
-        hash.AppendData(header.Slice(0x39d, 12));
-        return Convert.ToHexString(hash.GetHashAndReset());
-    }
-
-    private static async Task<byte[]> HashCacheAsync(FileStream cache, long length, CancellationToken cancellation)
-    {
-        cache.Position = 0;
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        var gateWait = waiting.Elapsed;
+        bool completed = false;
         try
         {
-            while (length > 0)
+            // Another source with the same payload may have saved this index while we waited for the gate.
+            if (persistentPath is not null &&
+                await TryLoadAsync(isoPartition, info, geometry, persistentPath, gateWait, cancellationToken) is { } built)
+                return built;
+            observer?.Started();
+            var scanning = Stopwatch.StartNew();
+            var master = await SvodHashIndex.BuildAsync(index.ScanPartition ?? isoPartition, isoPartition.Length,
+                geometry, cachePath, appendChecksum: persistentPath is not null, cancellationToken, observer is null ? null : observer.Scanned);
+            completed = true;
+            var scanned = new IndexBuildInfo(IndexOrigin.Built, gateWait, scanning.Elapsed, isoPartition.Length);
+            if (persistentPath is not null && !await PublishAsync(cachePath, persistentPath, cancellationToken))
             {
-                int count = (int)Math.Min(length, buffer.Length);
-                await cache.ReadExactlyAsync(buffer.AsMemory(0, count), cancellation);
-                hash.AppendData(buffer.AsSpan(0, count));
-                length -= count;
+                // Another server sharing this cache saved the same index while this one was scanning.
+                if (await TryLoadAsync(isoPartition, info, geometry, persistentPath, gateWait, cancellationToken) is { } theirs)
+                {
+                    SvodHashIndex.TryDelete(cachePath);
+                    return theirs;
+                }
+                File.Move(cachePath, persistentPath, overwrite: true);
             }
-            return hash.GetHashAndReset();
+            return CreatePackage(isoPartition, info, geometry, master, persistentPath ?? cachePath,
+                persistent: persistentPath is not null, build: scanned);
+        }
+        catch
+        {
+            SvodHashIndex.TryDelete(cachePath);
+            throw;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            index.BuildGate?.Release();
+            observer?.Ended(completed);
         }
     }
 
-    private static byte[] MakeHeader(string title, uint titleId, uint mediaId, uint version,
-        uint baseVersion, byte discNumber, byte discCount, byte platform, byte executableType,
-        uint contentType, int blocks, int partCount,
-        long totalPartSize, byte[] masterHash)
+    private static string? PersistentPath(string directory, string? cacheKey) =>
+        cacheKey is null ? null : Path.Combine(directory,
+            $"svod-v1-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey)))}.hashes");
+
+    /// <summary>
+    /// Moves a finished index to its saved name, or returns false when an index is already saved there.
+    /// On Windows a virus scanner or indexer can hold a file that was just written for a moment, so a
+    /// refused move is retried briefly before the scan is given up.
+    /// </summary>
+    private static async Task<bool> PublishAsync(string cachePath, string persistentPath, CancellationToken cancellationToken)
     {
-        byte[] header = new byte[HeaderSize];
-        "LIVE"u8.CopyTo(header);
-        // ISO2GOD's unrestricted descriptor is metadata, not a Microsoft signature.
-        header.AsSpan(0x22c, 8).Fill(0xff);
-        Write32(0x340, 0xad0e);
-        Write32(0x344, contentType);
-        Write32(0x348, 2);
-        Write32(0x354, mediaId);
-        Write32(0x358, version);
-        Write32(0x35c, baseVersion);
-        Write32(0x360, titleId);
-        header[0x364] = platform;
-        header[0x365] = executableType;
-        header[0x366] = discNumber;
-        header[0x367] = discCount;
-        header[0x379] = 0x24;
-        header[0x37a] = 5;
-        header[0x37b] = 5;
-        header[0x37c] = 0x11;
-        masterHash.CopyTo(header, 0x37d);
-        header[0x392] = (byte)(blocks >> 16);
-        header[0x393] = (byte)(blocks >> 8);
-        header[0x394] = (byte)blocks;
-        Write32(0x39d, (uint)partCount);
-        BinaryPrimitives.WriteUInt64BigEndian(header.AsSpan(0x3a1), (ulong)totalPartSize);
-        Write32(0x3a9, 1);
-        Encoding.BigEndianUnicode.GetBytes(title, header.AsSpan(0x411, 0x80));
-        Encoding.BigEndianUnicode.GetBytes(title, header.AsSpan(0x1691, 0x80));
-        SHA1.HashData(header.AsSpan(0x344, HeaderSize - 0x344), header.AsSpan(0x32c, 20));
-        return header;
-
-        void Write32(int offset, uint value) => BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(offset), value);
-    }
-
-    private sealed class SvodPart(string name, VirtualFile source, string cachePath,
-        long cacheOffset, long sourceStart, long length) : VirtualFile(name, source.LastModified)
-    {
-        public override long Length => length;
-
-        public override async ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
-            CancellationToken cancellationToken = default)
+        for (int attempt = 0; ; attempt++)
         {
-            ArgumentOutOfRangeException.ThrowIfNegative(offset);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (offset >= Length || buffer.IsEmpty)
-                return 0;
-            int wanted = (int)Math.Min(buffer.Length, Length - offset);
-            int done = 0;
-            while (done < wanted)
+            try
             {
-                long position = offset + done;
-                long indexOffset;
-                long payloadOffset;
-                int count;
-                if (position < BlockSize)
-                {
-                    indexOffset = cacheOffset + position;
-                    payloadOffset = -1;
-                    count = (int)Math.Min(wanted - done, BlockSize - position);
-                }
-                else
-                {
-                    long relative = position - BlockSize;
-                    long group = relative / (BlockSize + GroupBytes);
-                    int inGroup = (int)(relative % (BlockSize + GroupBytes));
-                    if (inGroup < BlockSize)
-                    {
-                        indexOffset = cacheOffset + BlockSize + group * BlockSize + inGroup;
-                        payloadOffset = -1;
-                        count = Math.Min(wanted - done, BlockSize - inGroup);
-                    }
-                    else
-                    {
-                        indexOffset = -1;
-                        payloadOffset = sourceStart + group * GroupBytes + inGroup - BlockSize;
-                        count = Math.Min(wanted - done, BlockSize + GroupBytes - inGroup);
-                    }
-                }
-                if (payloadOffset >= 0)
-                    await source.ReadExactlyAsync(payloadOffset, buffer.Slice(done, count), cancellationToken);
-                else
-                {
-                    using var handle = File.OpenHandle(cachePath, FileMode.Open, FileAccess.Read,
-                        FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess);
-                    int read = 0;
-                    while (read < count)
-                    {
-                        int n = await RandomAccess.ReadAsync(handle, buffer.Slice(done + read, count - read),
-                            indexOffset + read, cancellationToken);
-                        if (n == 0)
-                            throw new EndOfStreamException("SVOD hash cache was truncated.");
-                        read += n;
-                    }
-                }
-                done += count;
+                File.Move(cachePath, persistentPath);
+                return true;
             }
-            return done;
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                if (File.Exists(persistentPath))
+                    return false;
+                if (attempt == 4)
+                    throw;
+                await Task.Delay(100 * (attempt + 1), cancellationToken);
+            }
         }
+    }
+
+    private static async Task<GodPackage?> TryLoadAsync(VirtualFile isoPartition, GodMetadata info,
+        SvodGeometry geometry, string persistentPath, TimeSpan gateWait, CancellationToken cancellationToken)
+    {
+        if (!File.Exists(persistentPath))
+            return null;
+        byte[] savedMaster;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                savedMaster = await SvodHashIndex.LoadAsync(persistentPath, geometry, cancellationToken);
+                break;
+            }
+            catch (InvalidDataException)
+            {
+                // Not a whole index: discard it and scan the image again.
+                SvodHashIndex.TryDelete(persistentPath);
+                return null;
+            }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null; // Removed since it was looked for.
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException && attempt < 4)
+            {
+                // The index is looked for before waiting for the gate, so an image saved at the same moment by another
+                // (one with the same content) may be just moved into place and still held by a virus scanner or indexer.
+                await Task.Delay(100 * (attempt + 1), cancellationToken);
+            }
+        }
+        return CreatePackage(isoPartition, info, geometry, savedMaster, persistentPath, persistent: true,
+            build: new IndexBuildInfo(IndexOrigin.Saved, gateWait, TimeSpan.Zero, 0),
+            verify: () => VerifySavedAsync(persistentPath, geometry));
+    }
+
+    /// <summary>
+    /// Checks a saved index against its checksum the first time it is read. By then the package is being
+    /// served and cannot be rebuilt in place, so a damaged index is removed and the next start scans again.
+    /// </summary>
+    private static async Task VerifySavedAsync(string persistentPath, SvodGeometry geometry)
+    {
+        try
+        {
+            await SvodHashIndex.VerifyChecksumAsync(persistentPath, geometry);
+        }
+        catch (InvalidDataException error)
+        {
+            SvodHashIndex.TryDelete(persistentPath);
+            throw new InvalidDataException($"{error.Message} It was discarded; restart the server to rebuild it.", error);
+        }
+    }
+
+    /// <summary>The header stores the title in a fixed 63-unit UTF-16 field; never split a surrogate pair.</summary>
+    private static string TruncateTitle(string title)
+    {
+        if (title.Length <= MaxTitleCodeUnits)
+            return title;
+        int length = MaxTitleCodeUnits;
+        if (char.IsHighSurrogate(title[length - 1]) && char.IsLowSurrogate(title[length]))
+            length--;
+        return title[..length];
+    }
+
+    private static async Task ValidateXdvdfsAsync(VirtualFile partition, CancellationToken cancellationToken)
+    {
+        var descriptor = new byte[SectorBytes];
+        await partition.ReadExactlyAsync(XdvdfsDescriptorOffset, descriptor, cancellationToken);
+        if (!descriptor.AsSpan(0, 20).SequenceEqual(XdvdfsMagic) ||
+            !descriptor.AsSpan(0x7ec, 20).SequenceEqual(XdvdfsMagic))
+            throw new InvalidDataException("Missing XDVDFS volume descriptor at partition offset 0x10000.");
+        long rootStart = (long)BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(20)) * SectorBytes;
+        long rootLength = BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(24));
+        if (rootLength == 0 || rootStart > partition.Length || rootLength > partition.Length - rootStart)
+            throw new InvalidDataException("XDVDFS root directory is outside the partition.");
+    }
+
+    private static GodPackage CreatePackage(VirtualFile isoPartition, GodMetadata info, SvodGeometry geometry,
+        byte[] masterHash, string indexPath, bool persistent, IndexBuildInfo build, Func<Task>? verify = null)
+    {
+        byte[] header = GodHeader.Build(info, geometry, masterHash);
+        string title = info.TitleId.ToString("X8");
+        string contentTypeName = info.ContentType.ToString("X8");
+        string package = info.PackageName;
+        var root = ContentLayout.Create(title, contentTypeName, isoPartition.LastModified, out var contentType);
+        var partsDir = new VirtualDirectory(package + ".data", isoPartition.LastModified);
+        contentType.Add(new MemoryVirtualFile(package, header, isoPartition.LastModified));
+        contentType.Add(partsDir);
+        var index = new SvodIndexFile(indexPath, verify);
+        for (int part = 0; part < geometry.PartCount; part++)
+            partsDir.Add(new SvodPart($"Data{part:D4}", isoPartition, index,
+                geometry.PartOffsets[part], part * Svod.PartBytes, geometry.PartLengths[part]));
+        return new GodPackage(root, $"0000000000000000/{title}/{contentTypeName}/{package}", indexPath,
+            GodHeader.ComputeContentIdentity(header), persistent, index, build);
     }
 }

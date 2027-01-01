@@ -12,8 +12,9 @@ is vendored into this repository.
 
 The package offers MIT OR Apache-2.0; this distribution selects the MIT option.
 Preserve the following MIT license and upstream notices with redistributed
-copies. These notices do not select a license for X360-NetDrive's original code
-and do not replace the licenses of Raspberry Pi OS or other image components.
+copies. X360-NetDrive's original code is licensed separately under the root
+[MIT license](../LICENSE). These notices do not replace the licenses of
+Raspberry Pi OS or other image components.
 
 ### MIT license
 
@@ -110,3 +111,35 @@ The table is a list of numbers observed from program output; no `bzip2` source o
 The tests and benchmarks also use public test corpora (Silesia, Canterbury, enwik8), comparison packages and reference command-line
 tools. They are fetched or referenced by scripts under `tools/` and are never committed, packed or redistributed, so they carry
 no notice here.
+
+## Spectre.Console 0.58.0 and Spectre.Console.Ansi 0.58.0
+
+`--scan-only` draws its live progress and its tables with the unmodified,
+separately distributed Spectre.Console packages. Their NuGet metadata names the
+license as MIT and the copyright holders as given below; the packages do not
+state a year. No source is vendored into this repository.
+
+- [NuGet package](https://www.nuget.org/packages/Spectre.Console/0.58.0).
+- [Project and corresponding source](https://github.com/spectreconsole/spectre.console/tree/993ec307776fee59ddfe4fdbca98b3dc1240e831).
+
+### MIT license
+
+Copyright (c) Patrik Svensson, Phil Scott, Nils Andresen, Cédric Luthi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

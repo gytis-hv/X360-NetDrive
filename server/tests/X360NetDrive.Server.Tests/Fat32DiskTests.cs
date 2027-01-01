@@ -155,6 +155,36 @@ public sealed class Fat32DiskTests
     }
 
     [Fact]
+    public async Task Fat32Disk_FatTableReadsTheSameAtAnyOffsetAndLength()
+    {
+        var root = new VirtualDirectory("", Modified);
+        var folder = new VirtualDirectory("folder", Modified);
+        folder.Add(new MemoryVirtualFile("chain.bin", new byte[3 * ClusterSize + 1], Modified));
+        folder.Add(new MemoryVirtualFile("single.bin", new byte[1], Modified));
+        root.Add(folder);
+        root.Add(new MemoryVirtualFile("tail.bin", new byte[2 * ClusterSize], Modified));
+        var disk = new Fat32Disk(root);
+        var layout = await ReadLayoutAsync(disk);
+        // Past the last allocation every entry is free, so the start of the table and a stretch beyond it is enough.
+        var whole = await ReadAsync(disk, layout.FatStart, 3 * 4096);
+        Assert.Contains(whole, value => value != 0);
+
+        int[] lengths = [1, 2, 3, 5, 4, 7, 4095, 13, 4097, 6];
+        var pieced = new byte[whole.Length];
+        for (int position = 0, turn = 0; position < pieced.Length; turn++)
+        {
+            int count = Math.Min(lengths[turn % lengths.Length], pieced.Length - position);
+            await disk.ReadExactlyAsync(layout.FatStart + position, pieced.AsMemory(position, count));
+            position += count;
+        }
+        Assert.Equal(whole, pieced);
+
+        for (int offset = 0; offset < 48; offset++)
+            for (int count = 1; count <= 9; count++)
+                Assert.Equal(whole.AsSpan(offset, count).ToArray(), await ReadAsync(disk, layout.FatStart + offset, count));
+    }
+
+    [Fact]
     public async Task Fat32Disk_LayoutIsIndependentOfChildInsertionOrder()
     {
         var firstRoot = MakeOrderedRoot("alpha", "Zulu");

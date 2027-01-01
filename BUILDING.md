@@ -20,8 +20,70 @@ dotnet publish .\server\src\X360NetDrive.Server --configuration Release
 The framework-dependent publish is in
 `server/src/X360NetDrive.Server/bin/Release/net10.0/publish/`. It requires the
 matching .NET 10 ASP.NET Core runtime on the host. Keep the published files
-together, including `THIRD_PARTY_NOTICES.md`. For running it, see
+together, including `LICENSE` and `THIRD_PARTY_NOTICES.md`. For running it, see
 [server setup](SETUP.md#1-prepare-the-content-host).
+
+### Timing a scan
+
+`--scan-only` scans the library, prints what it found and exits without
+starting the server. With `--scan-timings` it also prints, for each scan, the
+time of every phase together with the file opens, reads and megabytes each phase
+asked of the library, how many ISOs came from the cache, how much was hashed and
+at what rate, and the slowest ISOs. A run that reads terabytes need not be
+repeated to learn something: these options narrow or change what is scanned, and
+none of them alters what a normal scan exposes.
+
+On a terminal the scan is shown live: images and bytes done, the rate at which
+images without a saved hash index are being read, an estimate of the time left,
+the phase that is running, each image being opened, queued or hashed, and the
+latest log messages. When it ends, tables give the phases, what was excluded or
+drew a warning, and (with `--scan-timings`) the slowest ISOs. When output is
+redirected, or with `--scan-plain`, nothing is drawn: log lines and plain-text
+reports are written as before, plus a progress line every 15 seconds. While a
+server indexes, `/health` and the library page give the same bytes, rate and
+estimate. The estimate assumes that the images not yet reached need hashing as
+often as those reached so far did.
+
+| Option | Use |
+| --- | --- |
+| `--scan-workers <1-64>` | Maximum concurrent ISO indexing and loose-content inspection operations (default 8). Also applies to the server. |
+| `--scan-filter <text>` | Only ISOs whose path under the library root contains the text, ignoring case. |
+| `--scan-skip-isos <n>` | Leave out the first *n* ISOs of the sorted list (after the filter), to reach images the operating system has not cached. |
+| `--scan-max-isos <n>` | Stop after *n* ISOs. These three options prevent cleanup of unused cache entries, but the scan can still create or update entries. |
+| `--scan-repeat <n>` | Scan *n* times in one process and print the runs side by side: the first fills the caches, the rest show what a restart costs. |
+| `--scan-no-hash` | Build no hash indexes: an image without a saved index gets a placeholder, so every other phase of a library-sized scan can be timed without reading its terabytes. A saved index is still used. Never serve a library opened this way. |
+| `--scan-no-god` | Leave out GOD packages and loose content, to time the ISOs alone. |
+| `--scan-fresh-cache` | Use an empty temporary cache, removed afterwards, so a cold scan can be repeated. Cannot be combined with `--cache`. |
+| `--scan-hash-workers <1-16>` | Hash indexes built at the same time on each physical disk (default 1: one image is read sequentially). Images on different disks (see `--library-root` more than once) are always hashed at the same time. More per disk may help on solid-state or network storage. Applies to the server as well. |
+| `--scan-single-hash-gate` | Hash one image at a time across all disks, as before a gate per disk existed, to measure what hashing several disks at once gains. |
+| `--scan-cached-reads` | Read images through the operating system's file cache to hash them. By default (Windows) they are read in 8 MiB steps without it: as fast on a disk, and a library of terabytes no longer pushes everything else out of the cache. Applies to the server as well. |
+| `--scan-report <file>` | Write every run's phases and per-ISO timings to a JSON file. |
+| `--scan-plain` | Plain text and log lines even on a terminal, for copying a run into a bug report. |
+| `--scan-trace-reads <file>` | Write each read of under 1 MiB (when, how long, offset, length, file) to tab-separated text, to see how many seeks a phase costs. |
+
+For example, to time everything except hashing on a whole library, cold and then
+warm, and to time the hashing of a single image:
+
+```powershell
+$server = .\server\src\X360NetDrive.Server\bin\Release\net10.0\X360NetDrive.Server.exe
+& $server --scan-only --library-root G:\Xbox\Games --scan-fresh-cache --scan-no-hash --scan-repeat 2 --scan-timings
+& $server --scan-only --library-root G:\Xbox\Games --scan-fresh-cache --scan-no-god --scan-filter "Bayonetta" --scan-timings
+```
+
+The operating system caches what it reads, so a second look at the same ISOs
+measures memory, not the disk: take the cold figure from images the machine has
+not read lately.
+
+What the hashing options gained when measured (a six-core desktop; 4 synthetic 1.5 GB images per disk,
+cold, `--scan-fresh-cache`):
+
+- Two spinning disks (`--library-root` twice): 52 s with a gate per disk, 72-78 s with `--scan-single-hash-gate`. The
+  slower disk sets the time; the library on one disk gains nothing.
+- One NVMe disk: 10.1 s with one hash worker (610 MB/s), 8.4-8.6 s with two, 7.0-8.4 s with four. Hashing already
+  uses every core, so more workers only fill the gaps between reads; the default of one stays right for a spinning disk.
+- Reading without the file cache matched reading through it when the data came off the disk (580-630 MB/s against
+  540-555 MB/s on the NVMe disk; 84 against 85 MB/s on a USB disk). Only data already in memory is faster cached
+  (980 MB/s), which a first scan of a library larger than memory never has.
 
 ### Self-contained single-file server
 
@@ -37,9 +99,26 @@ dotnet publish .\server\src\X360NetDrive.Server\X360NetDrive.Server.csproj `
 Use `linux-x64` for Linux x64. These are self-contained: the host does not need
 a separate .NET runtime. Linux still requires compatible system libraries,
 including ICU and OpenSSL. The executable may extract native runtime files to a
-temporary location at startup. Keep `THIRD_PARTY_NOTICES.md` with the executable
-when distributing it. The release workflow packages only the executable and
-notices; see [GitHub releases](#github-releases).
+temporary location at startup. Keep `LICENSE` and `THIRD_PARTY_NOTICES.md`
+with the executable when distributing it. The release workflow packages the
+executable, project license, and third-party notices; see
+[GitHub releases](#github-releases).
+
+Run the release smoke checks on a freshly published executable for the current
+host (the example uses Windows). The harness copies only the executable into a
+temporary directory and starts it locally with a synthetic ISO; it needs the
+.NET 10 SDK but no Python, real games, or devices.
+
+```powershell
+dotnet run --project .\server\tests\X360NetDrive.Server.Smoke --configuration Release -- .\publish\win-x64\X360NetDrive.Server.exe
+```
+
+The harness plays the Pi: it listens, and the server must connect to it and
+prove it holds the Pi link key. The checks cover refusal of bad command lines,
+the one-line report of an address that is already in use, distinct Pi and web
+UI keys, authenticated manifest and library page access, a Pi setup ZIP
+download, and reads of the 4K FAT filesystem and generated GOD payload over
+that connection.
 
 ## Raspberry Pi image
 
@@ -51,8 +130,8 @@ mounts, and `systemd-nspawn`. Cross-architecture builds need working ARM user
 emulation/binfmt support. WSL2 requires these features to be available in its
 environment; they are not guaranteed in every WSL configuration.
 
-The builder needs Go 1.24 or newer on the host to cross-compile the lightweight
-control agent (no Go runtime is needed on the Pi), plus these packages:
+The builder needs Go 1.24 or newer on the host to cross-compile the Pi agent
+(no Go runtime is needed on the Pi), plus these packages:
 
 ```bash
 sudo apt update
@@ -75,8 +154,10 @@ sudo env GO="$(command -v go)" bash build_image.sh
 The public build removes the base image's first-boot `pi` placeholder account
 and rejects unexpected interactive accounts. It locks root and masks
 first-boot account creation, SSH and console getty services. It does not accept
-an account file. Configure Wi-Fi and server settings on `bootfs` as described
-in [Prepare and use](SETUP.md).
+an account file. Configure Wi-Fi and the Pi link key by downloading setup files
+from the authenticated server page; adjust the address on `bootfs` if using a
+fixed IP. See [Prepare and use](SETUP.md). The image includes the project's MIT
+license beside the agent.
 
 The builder caches the base archive in `rpi/build_work/` and writes the raw
 `rpi/x360-netdrive-v1.0.img`. A cached archive that fails checksum verification
@@ -130,33 +211,63 @@ The account is provisioned before the overlay is enabled and the image's copy
 of `userconf.txt` is consumed. The debug build overwrites the same output filename
 as the public build. Use debug images only on a trusted network.
 
-## Test Pi scripts
+## Test Pi scripts and agent
 
 On Linux or WSL, from the repository root:
 
 ```bash
-python3 -m unittest discover -s rpi/tests -p "test_*.py" -v
+(cd rpi/agent && go test ./...)
 for script in rpi/build_image.sh rpi/scripts/*.sh; do
     bash -n "$script" || exit
 done
 ```
 
+The Go tests include Linux shell-script checks, which are skipped on Windows.
+They cover the key handshake, discovery and the Wi-Fi script, with stand-ins
+for the block device and the USB gadget; neither is touched.
 These checks do not build, flash, or modify an image. A successful build or
 test run alone does not establish hardware or release readiness.
 
-Test and build the Go controller from `rpi/control/`:
+Build the Pi agent from `rpi/agent/`:
 
 ```bash
-go test ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o x360-netdrive-control .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o x360-netdrive-agent .
 ```
 
 The image builder does this cross-compilation automatically and installs the
 executable with its systemd unit. No npm packages or frontend build are needed.
 
+### Checking the agent against a real block device
+
+No automated test covers the part of the agent that drives the kernel
+(`nbd_linux.go`). It can be exercised without a Pi on any Linux machine or WSL
+distribution that has the `nbd` kernel module and root access:
+
+1. Build the agent for that machine (`CGO_ENABLED=0 go build -o agent .` in
+   `rpi/agent/`) and load the module with `sudo modprobe nbd`.
+2. The USB gadget needs Pi hardware, so put a script named `modprobe` that
+   only exits 0 in a directory of its own, and write any serial number and a
+   key to two files.
+3. Run the agent as root with that directory first in `PATH`:
+   `./agent --key-file key.txt --serial-file serial.txt --device /dev/nbd0`.
+4. Start the server, sign in to its page, and enter the key from `key.txt` and
+   the machine's address in **Pi connection settings**.
+
+`/dev/nbd0` should then report 4,398,046,507,008 bytes, 4096-byte sectors and
+read-only (`blockdev --getsize64 --getss --getro /dev/nbd0`), and its first
+partition mounts read-only as FAT32. Stopping the server should return the
+device to size 0, and starting it again should bring the drive back. This
+checks the handshake and the block path; it does not check the USB gadget, the
+Pi's kernel or the Xbox.
+
 ## GitHub releases
 
-Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml).
+Every branch push and pull request runs the
+[checks workflow](.github/workflows/ci.yml): the server tests, a syntax check of
+the Pi scripts, and `go vet` and the Pi agent's tests with the race detector.
+
+Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml),
+which runs the same checks first.
 After tests pass, it builds the public no-login Pi image and single-file server
 executables for Windows x64 and Linux x64. Each server executable is smoke-tested
 in isolation. If all jobs succeed, the workflow creates a GitHub release or
@@ -168,7 +279,7 @@ The downloads are:
 
 - `x360-netdrive-rpi-zero2w.img.xz` — compressed raw SD-card image.
 - `x360-netdrive-server-win-x64.zip` and `x360-netdrive-server-linux-x64.zip`
-  — executable plus server third-party notices.
+  — executable, project MIT license, and server third-party notices.
 - `SHA256SUMS.txt` — SHA-256 checksums of those three downloads.
 
 Verify the checksums after download as described in

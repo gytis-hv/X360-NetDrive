@@ -40,12 +40,12 @@ fi
         echo "NetworkManager device status failed."
     fi
     echo "--- Service states ---"
-    systemctl show x360-netdrive-wifi.service x360-netdrive.service ssh.service \
+    systemctl show x360-netdrive-wifi.service x360-netdrive-agent.service ssh.service \
         -p Id -p ActiveState -p SubState -p Result
     echo "--- Recent service logs ---"
     journalctl -b --no-pager -n 100 -o short-iso \
         -u NetworkManager.service -u x360-netdrive-wifi.service \
-        -u x360-netdrive.service -u ssh.service
+        -u x360-netdrive-agent.service -u ssh.service
 } | tail -c 131072 > "$TEMP"
 mv "$TEMP" "$BOOT/x360-debug.log"
 sync -f "$BOOT/x360-debug.log"

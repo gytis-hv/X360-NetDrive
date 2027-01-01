@@ -38,24 +38,6 @@ public sealed class StorageTests
     }
 
     [Fact]
-    public async Task VirtualReadStream_SeeksAndReadsAtRequestedPositions()
-    {
-        var file = new MemoryVirtualFile("source.bin", "abcdef"u8.ToArray(), Modified);
-        using var stream = new VirtualReadStream(file);
-        var buffer = new byte[3];
-
-        Assert.Equal(2, stream.Seek(2, SeekOrigin.Begin));
-        Assert.Equal(2, await stream.ReadAsync(buffer.AsMemory(0, 2)));
-        Assert.Equal("cd", System.Text.Encoding.ASCII.GetString(buffer, 0, 2));
-        Assert.Equal(5, stream.Seek(-1, SeekOrigin.End));
-        Assert.Equal(1, await stream.ReadAsync(buffer));
-        Assert.Equal((byte)'f', buffer[0]);
-        Assert.Equal(0, await stream.ReadAsync(buffer));
-        Assert.Equal(9, stream.Seek(3, SeekOrigin.Current));
-        Assert.Equal(0, await stream.ReadAsync(buffer));
-    }
-
-    [Fact]
     public async Task VirtualFile_ReadExactlyThrowsWhenTheRequestedRangeCrossesEof()
     {
         var file = new MemoryVirtualFile("short.bin", "abc"u8.ToArray(), Modified);

@@ -63,12 +63,12 @@ if [ "$HEADLESS_DEBUG" = 1 ]; then
 fi
 
 GO="${GO:-go}"
-CONTROL_BINARY=$(realpath -m "$WORK_DIR/x360-netdrive-control")
+AGENT_BINARY=$(realpath -m "$WORK_DIR/x360-netdrive-agent")
 mkdir -p "$WORK_DIR"
 (
-    cd control
+    cd agent
     CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 "$GO" build -trimpath \
-        -ldflags="-s -w" -o "$CONTROL_BINARY" .
+        -ldflags="-s -w" -o "$AGENT_BINARY" .
 )
 mkdir -p "$WORK_DIR" "$MOUNT_DIR"
 if mountpoint -q "$MOUNT_DIR" || mountpoint -q "${MOUNT_DIR}/boot/firmware"; then
@@ -120,17 +120,16 @@ if [ "$HEADLESS_DEBUG" = 1 ]; then
 fi
 
 cp config/x360-netdrive.txt "${MOUNT_DIR}/boot/firmware/x360-netdrive.txt"
-cp scripts/x360-netdrive.sh "${MOUNT_DIR}/usr/local/bin/x360-netdrive.sh"
-chmod +x "${MOUNT_DIR}/usr/local/bin/x360-netdrive.sh"
-install -m 755 scripts/x360-nbd-size.py "${MOUNT_DIR}/usr/local/bin/"
-install -m 755 "$CONTROL_BINARY" "${MOUNT_DIR}/usr/local/bin/x360-netdrive-control"
+install -m 755 scripts/x360-netdrive-wifi.sh "${MOUNT_DIR}/usr/local/bin/"
+install -m 755 "$AGENT_BINARY" "${MOUNT_DIR}/usr/local/bin/x360-netdrive-agent"
 install -D -m 644 "$("$GO" env GOROOT)/LICENSE" \
-    "${MOUNT_DIR}/usr/share/doc/x360-netdrive-control/GO-LICENSE"
-cp systemd/x360-netdrive.service "${MOUNT_DIR}/etc/systemd/system/x360-netdrive.service"
-install -m 644 systemd/x360-netdrive-wifi.service systemd/x360-netdrive-source.service \
-    systemd/x360-netdrive-control.service "${MOUNT_DIR}/etc/systemd/system/"
-install -m 600 /dev/null "${MOUNT_DIR}/boot/firmware/x360-admin-token.txt"
-install -d -m 700 "${MOUNT_DIR}/boot/firmware/x360-netdrive"
+    "${MOUNT_DIR}/usr/share/doc/x360-netdrive-agent/GO-LICENSE"
+install -m 644 ../LICENSE \
+    "${MOUNT_DIR}/usr/share/doc/x360-netdrive-agent/X360-NetDrive-LICENSE"
+install -m 644 systemd/x360-netdrive-wifi.service systemd/x360-netdrive-agent.service \
+    "${MOUNT_DIR}/etc/systemd/system/"
+# The key shared with the server; the agent does not start until the user has filled it in.
+install -m 600 /dev/null "${MOUNT_DIR}/boot/firmware/x360-key.txt"
 if [ "$HEADLESS_DEBUG" = 1 ]; then
     install -m 755 scripts/x360-netdrive-diagnostics.sh "${MOUNT_DIR}/usr/local/bin/"
     install -m 644 systemd/x360-netdrive-diagnostics.service systemd/x360-netdrive-diagnostics.timer \
@@ -145,7 +144,7 @@ systemd-nspawn -D "$MOUNT_DIR" /bin/bash -e -c "
     export DEBIAN_FRONTEND=noninteractive
     sed -i 's/^MODULES=.*/MODULES=most/' /etc/initramfs-tools/initramfs.conf
     apt-get update
-    apt-get install -y --no-install-recommends nbdkit nbd-client curl zram-tools python3
+    apt-get install -y --no-install-recommends zram-tools
 
     cat << 'EOF' > /etc/default/zramswap
 ALGO=lz4
@@ -154,9 +153,8 @@ PRIORITY=100
 EOF
 
     systemctl enable zramswap.service
-    systemctl enable x360-netdrive.service
     systemctl enable x360-netdrive-wifi.service
-    systemctl enable x360-netdrive-control.service
+    systemctl enable x360-netdrive-agent.service
 "
 
 if [ "$HEADLESS_DEBUG" = 0 ]; then

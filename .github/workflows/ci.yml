@@ -1,0 +1,39 @@
+name: Checks
+
+# Runs on every branch push and pull request, and is the first stage of a release
+# (release.yml calls it), so a release never tests anything this has not.
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Test server and Pi scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test server
+        run: dotnet test server/X360-NetDrive.slnx --configuration Release
+      - name: Test Pi scripts
+        run: |
+          for script in rpi/build_image.sh rpi/scripts/*.sh; do
+            bash -n "$script"
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Test Pi agent
+        working-directory: rpi/agent
+        run: |
+          go vet ./...
+          go test -race ./...

@@ -1,139 +1,238 @@
-using X360NetDrive.Server.Fat;
+using X360NetDrive.Server;
+using X360NetDrive.Server.Cli;
 using X360NetDrive.Server.Http;
 using X360NetDrive.Server.Library;
+using X360NetDrive.Server.Pis;
 using X360NetDrive.Server.Storage;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
+using System.Diagnostics;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
-foreach (var option in new[] { "god", "god-only", "selection-only", "iso-metadata-layout", "auto-library" })
+ServerOptions options;
+try
 {
-    if (builder.Configuration[option] is not null)
-        throw new ArgumentException($"--{option} is no longer supported; the server always uses the automatic GOD library.");
+    Console.WriteLine(ServerOptions.Usage);
+    options = ServerOptions.Parse(args);
 }
-if (builder.Configuration["sector-bytes"] is not null)
-    throw new ArgumentException("--sector-bytes is no longer supported; the server always uses 4096-byte sectors.");
-var cacheDirectory = builder.Configuration["cache"]
-    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "X360-NetDrive", "server-cache");
-var app = builder.Build();
-var libraryRoot = builder.Configuration["library-root"];
-if (!string.IsNullOrWhiteSpace(libraryRoot) &&
-    (!string.IsNullOrWhiteSpace(builder.Configuration["iso"]) ||
-     !string.IsNullOrWhiteSpace(builder.Configuration["iso-root"]) ||
-     !string.IsNullOrWhiteSpace(builder.Configuration["god-root"])))
-    throw new ArgumentException("--library-root cannot be combined with --iso, --iso-root, or --god-root.");
-using var library = await IsoLibrary.OpenAsync(builder.Configuration["iso"], libraryRoot ?? builder.Configuration["iso-root"],
-    builder.Configuration["title"], cacheDirectory, app.Logger,
-    godRoot: libraryRoot ?? builder.Configuration["god-root"]);
-var snapshot = library.Snapshot;
-if (builder.Configuration["control-token-file"] is { } controlTokenFile)
+catch (ArgumentException error)
 {
-    var publicUrl = builder.Configuration["public-url"]
-        ?? throw new ArgumentException("Server control requires --public-url reachable by the Pi.");
-    var piUrl = builder.Configuration["pi-url"];
-    var token = (await File.ReadAllTextAsync(controlTokenFile)).Trim();
-    var statePath = builder.Configuration["selection-state"]
-        ?? Path.Combine(cacheDirectory, "selected-games.json");
-    var control = new ServerControl(library, piUrl, publicUrl, token, statePath);
-    app.MapMethods("/control", ["GET", "POST"], control.Handle);
-    app.MapGet("/control/icon/{id}", control.Icon);
+    Console.Error.WriteLine(error.Message);
+    return 2;
 }
-var volume = library.Volume;
-var disk = new Fat32Disk(volume.Root, "X360NET", Convert.ToUInt32(snapshot[..8], 16));
-var diskPath = $"/exports/{snapshot}/disk";
-var singleGame = library.Games.Count == 1 ? library.Games[0] : null;
+
+if (options.ScanOnly)
+    return await ScanOnlyAsync(options);
+
+ServerSettings settings;
+SharedKey piKey;
+SharedKey webKey;
+string settingsPath = Path.Combine(options.CacheDirectory, "server-settings.json");
+try
+{
+    var loaded = await ServerSettingsStore.LoadOrCreateAsync(settingsPath);
+    settings = loaded.Settings;
+    piKey = SharedKey.Parse(settings.PiKey);
+    webKey = SharedKey.Parse(settings.WebKey);
+    Console.WriteLine($"Web UI login: {SharedKey.AdminUser} / {settings.WebKey}");
+}
+catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine(error.Message);
+    return 2;
+}
+
+// The host is given only the address to listen on; every other option was read above.
+var builder = WebApplication.CreateBuilder(options.HostArguments);
+// Set here and not in a settings file, because the executable is shipped on its own.
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+// A host that cannot start is reported in one line where the server is run, below.
+builder.Logging.AddFilter("Microsoft.Extensions.Hosting.Internal.Host", LogLevel.None);
+// Disposed last, after the library below: a scan that is being stopped still writes to the log.
+await using var app = builder.Build();
+
+// The library opens in the background: the server listens at once and reports progress on /health;
+// Pis are connected when the first index of a large library has finished. Nothing is read until the
+// server is known to have its address.
+var listening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var library = new LibraryHost(async (progress, cancellation) =>
+{
+    await listening.Task.WaitAsync(cancellation);
+    return await GameLibrary.OpenRootsAsync(options.LibraryRoots, options.CacheDirectory,
+        app.Logger, progress, cancellation,
+        maxConcurrency: options.ScanWorkers, logTimings: options.ScanTimings, tuning: options.ToTuning());
+},
+// A library of the first images done, opened again from the cache they have just been saved to. It reads nothing
+// that has not been hashed and removes nothing from the cache (a scan of part of the library never does).
+options.ServeWhileIndexing
+    ? (done, cancellation) => GameLibrary.OpenRootsAsync(options.LibraryRoots, options.CacheDirectory,
+        app.Logger, null, cancellation, maxConcurrency: options.ScanWorkers, maxIsos: done,
+        tuning: options.ToTuning())
+    : null, app.Logger);
+_ = library.Opening.ContinueWith(opening =>
+{
+    if (opening.IsCompletedSuccessfully)
+    {
+        var volume = opening.Result.Volume;
+        app.Logger.LogInformation("Ready: exposing {Games} ISO(s), {GodPackages} GOD package(s), {ContentPackages} content package(s); {Excluded} excluded, {Warnings} warnings",
+            volume.Games.Length, volume.GodPackages.Length, volume.ContentPackages.Length,
+            opening.Result.Excluded.Count, opening.Result.Warnings.Count);
+    }
+    else if (opening.IsFaulted)
+    {
+        app.Logger.LogCritical(opening.Exception!.GetBaseException(), "The library could not be opened.");
+        app.Lifetime.StopApplication();
+    }
+}, TaskScheduler.Default);
+
+// Pis are passive. This server finds them, or is told where they are, and connects to each one.
+var links = new PiLinkService(library, piKey, settings.Pis, app.Logger);
+var piConfiguration = new PiConfiguration(settingsPath, settings, links);
+var serving = links.RunAsync(app.Lifetime.ApplicationStopping);
+var page = new LibraryPage(library, webKey, links);
+app.MapGet("/", page.Handle);
+app.MapGet("/icon/{id}", page.Icon);
+app.MapPost("/setup/pi", new PiSetupPage(webKey, () => piConfiguration.PiKey).Download)
+    .WithMetadata(new RequestSizeLimitAttribute(PiSetupPage.MaximumFormBytes));
+app.MapPost("/settings/pis", new PiSettingsPage(webKey, piConfiguration).Save)
+    .WithMetadata(new RequestSizeLimitAttribute(PiSetupPage.MaximumFormBytes));
+
 app.UseExceptionHandler(handler => handler.Run(async context =>
 {
     var error = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;
-    app.Logger.LogError(error, "Virtual export request failed.");
-    await Results.Problem("Virtual export read failed.", statusCode: 500).ExecuteAsync(context);
+    app.Logger.LogError(error, "Request failed.");
+    await Results.Problem("The request could not be answered.", statusCode: 500).ExecuteAsync(context);
 }));
-app.MapGet("/health", () => Results.Ok(new
+new ExportEndpoints(library, webKey).Map(app);
+try
 {
-    Status = "ready", TitleId = singleGame?.TitleId, Games = library.Games.Count,
-    GodPackages = library.GodPackages.Count, ContentPackages = library.ContentPackages.Count,
-    Excluded = library.Excluded.Count, Warnings = library.Warnings.Count
-}));
-app.MapGet("/", () => Results.Json(new
+    await app.StartAsync();
+}
+catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException)
 {
-    Title = singleGame?.Title ?? (library.Games.Count == 0 ? "GOD library" : "ISO library"),
-    TitleId = singleGame?.TitleId, MediaId = singleGame?.MediaId,
-    Disk = diskPath, DiskBytes = disk.Length, SectorBytes = disk.SectorBytes,
-    Disks = new[] { new
+    // The address given with --urls is in use, or is not one of this machine's.
+    Console.Error.WriteLine($"The server could not listen for its pages: {error.Message}");
+    return 1;
+}
+listening.SetResult();
+await app.WaitForShutdownAsync();
+await serving;
+return library.Opening.IsFaulted ? 1 : 0;
+
+static async Task<int> ScanOnlyAsync(ServerOptions options)
+{
+    // On a terminal the scan is shown live and its log messages are kept for that display; otherwise they are printed.
+    var display = ScanConsole.ForProcess(options.ScanPlain);
+    using var loggerFactory = LoggerFactory.Create(builder =>
     {
-        Disk = diskPath, DiskBytes = disk.Length, SectorBytes = disk.SectorBytes,
-        volume.Games, volume.GodPackages, volume.ContentPackages
-    } },
-    LaunchPath = singleGame?.LaunchPath, GodPackage = singleGame?.GodPackage,
-    Games = library.Games, GodPackages = library.GodPackages, ContentPackages = library.ContentPackages,
-    Excluded = library.Excluded, Warnings = library.Warnings,
-    IsoMetadataLayout = true,
-    GodOnly = true,
-    AutoLibrary = true,
-    Duplicates = library.Duplicates,
-    SelectionOnly = true,
-    ReadOnly = true
-}));
-app.MapMethods(diskPath, ["GET", "HEAD"], () => DiskEndpoint.Read(disk, snapshot, diskPath));
-var selections = new Dictionary<string, Fat32Disk>(StringComparer.Ordinal);
-var selectionLock = new object();
-app.MapGet("/catalog", () => Results.Json(new
-{
-    Snapshot = snapshot, Games = library.Catalog, library.GameGroups, AutoLibrary = true,
-    DefaultGames = library.ResolveSelection([]), library.Duplicates
-}));
-app.MapPost("/selections", (SelectionRequest request) =>
-{
-    if (request.Games is null)
-        return Results.BadRequest("Supply a list of game identifiers.");
-    var ids = request.Games.Order(StringComparer.Ordinal).ToArray();
-    VirtualDirectory root;
+        if (display.IsLive)
+            builder.AddProvider(display.Messages);
+        else
+            builder.AddSimpleConsole();
+    });
+    var logger = loggerFactory.CreateLogger("Scan");
+    using var stopping = new CancellationTokenSource();
+    ConsoleCancelEventHandler cancel = (_, eventArgs) =>
+    {
+        eventArgs.Cancel = true;
+        stopping.Cancel();
+    };
+    Console.CancelKeyPress += cancel;
+    // A scan that is timed from an empty cache is repeatable; the cache it fills is of no use afterwards.
+    string? temporaryCache = options.ScanFreshCache
+        ? Path.Combine(Path.GetTempPath(), $"x360-scan-{Guid.NewGuid():N}") : null;
+    string cache = temporaryCache ?? options.CacheDirectory;
+    var runs = new List<ScanRun>();
+    ReadTracer? tracer = null;
     try
     {
-        root = library.ProjectSelection(ids);
-    }
-    catch (ArgumentException error)
-    {
-        return Results.BadRequest(error.Message);
-    }
-    string selectionId = Convert.ToHexString(SHA256.HashData(
-        Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { snapshot, ids })))).ToLowerInvariant()[..24];
-    Fat32Disk selectedDisk;
-    lock (selectionLock)
-    {
-        if (!selections.TryGetValue(selectionId, out selectedDisk!))
+        if (options.ScanTraceReads is not null)
         {
-            if (selections.Count >= 128)
-                return Results.Conflict("The server has reached its selection snapshot limit; restart it when no Xbox is using it.");
             try
             {
-                selectedDisk = new Fat32Disk(root, "X360NET", Convert.ToUInt32(selectionId[..8], 16));
+                SourceIo.Tracer = tracer = new ReadTracer(options.ScanTraceReads, options.LibraryRoots);
             }
-            catch (Fat32CapacityException error)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                return Results.BadRequest(error.Message);
+                Console.Error.WriteLine($"The read trace could not be written: {error.Message}");
+                return 1;
             }
-            selections.Add(selectionId, selectedDisk);
         }
+        if (temporaryCache is not null)
+            logger.LogInformation("Using the empty cache {Cache}; it is removed when the scan ends.", temporaryCache);
+        for (int number = 1; number <= options.ScanRepeat; number++)
+        {
+            var profile = new ScanProfile { LogEachIso = options.ScanTimings };
+            var progress = new ScanProgress();
+            long allocated = GC.GetTotalAllocatedBytes();
+            int collections = GC.CollectionCount(2);
+            var timer = Stopwatch.StartNew();
+            // Disposed at the end of each pass, so the next one opens every file again as a new start would.
+            using var library = await display.RunAsync(string.Join("; ", options.LibraryRoots), progress, profile, logger,
+                () => GameLibrary.OpenRootsAsync(options.LibraryRoots, cache,
+                    logger, progress: progress, cancellationToken: stopping.Token,
+                    maxConcurrency: options.ScanWorkers, maxIsos: options.ScanMaxIsos, logTimings: options.ScanTimings,
+                    tuning: options.ToTuning(), profile: profile));
+            timer.Stop();
+            var run = new ScanRun(number, timer.Elapsed.TotalMilliseconds, library.Volume.Games.Length,
+                library.Volume.GodPackages.Length, library.Volume.ContentPackages.Length, library.Excluded.Count,
+                library.Warnings.Count, GC.GetTotalAllocatedBytes() - allocated, GC.CollectionCount(2) - collections,
+                profile.Phases, profile.Isos, library.Snapshot);
+            runs.Add(run);
+            logger.LogInformation("Scan {Number}/{Runs} finished in {ElapsedMs:F0} ms: {Games} ISO(s), " +
+                "{GodPackages} GOD package(s), {ContentPackages} content package(s); {Excluded} excluded, {Warnings} warnings",
+                number, options.ScanRepeat, run.ElapsedMs, run.Games, run.GodPackages, run.ContentPackages,
+                run.Excluded, run.Warnings);
+            display.WriteRun(run, options.ScanRepeat, options.ScanTimings, library.Excluded, library.Warnings);
+        }
+        if (options.ScanTimings && runs.Count > 1)
+            display.WriteComparison(runs);
+        return 0;
     }
-    return Results.Json(new
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested)
     {
-        Disk = $"/exports/{selectionId}/disk", DiskBytes = selectedDisk.Length,
-        SectorBytes = selectedDisk.SectorBytes, GodOnly = true, ReadOnly = true
-    });
-});
-app.MapMethods("/exports/{id}/disk", ["GET", "HEAD"], (string id) =>
-{
-    Fat32Disk? selectedDisk;
-    lock (selectionLock)
-        selections.TryGetValue(id, out selectedDisk);
-    return selectedDisk is null ? Results.NotFound() : DiskEndpoint.Read(selectedDisk, id, $"/exports/{id}/disk");
-});
-app.Logger.LogInformation("Ready: {Games} ISO(s), {GodPackages} GOD package(s), {ContentPackages} content package(s), {Excluded} excluded, {Warnings} warnings",
-    library.Games.Count, library.GodPackages.Count, library.ContentPackages.Count, library.Excluded.Count, library.Warnings.Count);
-await app.RunAsync();
+        Console.Error.WriteLine("Scan cancelled.");
+        return 130;
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+        or InvalidDataException)
+    {
+        Console.Error.WriteLine($"The library could not be opened: {error.Message}");
+        return 1;
+    }
+    finally
+    {
+        Console.CancelKeyPress -= cancel;
+        SourceIo.Tracer = null;
+        tracer?.Dispose();
+        if (options.ScanReport is not null && runs.Count > 0)
+            await WriteReportAsync(options, runs, logger);
+        if (temporaryCache is not null)
+            TryDeleteDirectory(temporaryCache);
+    }
+}
 
-public partial class Program;
-public sealed record SelectionRequest(string[]? Games);
+static async Task WriteReportAsync(ServerOptions options, List<ScanRun> runs, ILogger logger)
+{
+    try
+    {
+        string path = Path.GetFullPath(options.ScanReport!);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, ScanReport.ToJson(options, runs));
+        logger.LogInformation("Wrote the scan report to {Path}", path);
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"The scan report could not be written: {error.Message}");
+    }
+}
+
+static void TryDeleteDirectory(string path)
+{
+    try
+    {
+        Directory.Delete(path, recursive: true);
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"The temporary cache {path} could not be removed: {error.Message}");
+    }
+}

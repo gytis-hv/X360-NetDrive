@@ -1,11 +1,12 @@
 **/bin/
 **/obj/
 **/__pycache__/
+.cache/
 build_work/
 *.img
 *.img.xz
 *.iso
 rpi/config/userconf.txt
-rpi/control/x360-netdrive-control
-rpi/control/x360-netdrive-control.exe
+rpi/agent/x360-netdrive-agent
+rpi/agent/x360-netdrive-agent.exe
 TestResults/

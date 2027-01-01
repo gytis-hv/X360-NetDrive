@@ -11,8 +11,8 @@ public sealed class Fat32Disk : VirtualFile
 {
     public const int SectorSize = 4096;
     public const long MaximumDiskBytes = 16L * 1024 * 1024 * 1024 * 1024 - SectorSize;
-    private const byte sectorsPerCluster = 16;
-    private const int clusterSize = SectorSize * sectorsPerCluster;
+    private const byte SectorsPerCluster = 16;
+    private const int ClusterSize = SectorSize * SectorsPerCluster;
     private const uint PartitionStart = 2048;
     private const uint ReservedSectors = 32;
     private const uint MinimumClusters = 65536;
@@ -35,13 +35,43 @@ public sealed class Fat32Disk : VirtualFile
         : base("disk.img", (root ?? throw new ArgumentNullException(nameof(root))).LastModified)
     {
         var volumeLabel = MakeVolumeLabel(label);
-        var directories = new List<DirectoryLayout>();
-        var seenDirectories = new HashSet<VirtualDirectory>(ReferenceEqualityComparer.Instance);
-        var rootLayout = new DirectoryLayout(root, null);
-        directories.Add(rootLayout);
-        seenDirectories.Add(root);
+        var directories = SnapshotTree(root);
+        var (usedClusters, allocated) = AllocateClusters(directories);
+        var geometry = Geometry.For(usedClusters);
 
-        // Snapshot names, lengths and timestamps before assigning any disk addresses.
+        clusterCount = geometry.TotalClusters;
+        fatStart = geometry.FatStart;
+        fatLength = geometry.FatLength;
+        dataStart = geometry.DataStart;
+        Length = geometry.DiskBytes;
+        allocations = allocated.ToArray();
+        extents = BuildExtents(directories, volumeLabel);
+
+        mbr = MakeMbr(geometry.PartitionSectors);
+        boot = MakeBoot(geometry.PartitionSectors, geometry.FatSectors, directories[0].Cluster, volumeLabel, volumeId);
+        fsInfo = MakeFsInfo(clusterCount - (uint)usedClusters, (uint)(usedClusters + 2));
+    }
+
+    /// <summary>
+    /// Checks that a tree can be laid out as FAT32 (valid names, file sizes and cluster counts) without
+    /// building the image. Throws what the constructor would throw.
+    /// </summary>
+    public static void Validate(VirtualDirectory root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        var (usedClusters, _) = AllocateClusters(SnapshotTree(root));
+        _ = Geometry.For(usedClusters);
+    }
+
+    /// <summary>
+    /// Walks the virtual tree breadth-first, validating names and capturing names, sizes and aliases
+    /// before any disk address is assigned. The root layout is always first.
+    /// </summary>
+    private static List<DirectoryLayout> SnapshotTree(VirtualDirectory root)
+    {
+        var rootLayout = new DirectoryLayout(root, null);
+        var directories = new List<DirectoryLayout> { rootLayout };
+        var seenDirectories = new HashSet<VirtualDirectory>(ReferenceEqualityComparer.Instance) { root };
         for (var index = 0; index < directories.Count; index++)
         {
             var directory = directories[index];
@@ -71,7 +101,12 @@ public sealed class Fat32Disk : VirtualFile
                     throw new InvalidDataException($"Unsupported virtual node: {child.Name}");
             }
         }
+        return directories;
+    }
 
+    /// <summary>Assigns clusters to every directory, then every non-empty file, in tree order.</summary>
+    private static (ulong UsedClusters, List<Allocation> Allocations) AllocateClusters(List<DirectoryLayout> directories)
+    {
         ulong nextCluster = 2;
         var allocated = new List<Allocation>();
         foreach (var directory in directories)
@@ -87,26 +122,11 @@ public sealed class Fat32Disk : VirtualFile
             foreach (var child in directory.Children)
                 if (child.Node is VirtualFile && child.Size != 0)
                     child.Cluster = Allocate(child.Size, ref nextCluster, allocated);
+        return (nextCluster - 2, allocated);
+    }
 
-        var usedClusters = nextCluster - 2;
-        var totalClusters = Math.Max((ulong)MinimumClusters, checked(usedClusters + ExtraFreeClusters));
-        if (totalClusters > MaximumClusters)
-            throw new InvalidDataException("FAT32 cluster limit exceeded.");
-        clusterCount = (uint)totalClusters;
-        var entriesPerSector = SectorBytes / sizeof(uint);
-        var fatSectors = (totalClusters + 2 + (ulong)entriesPerSector - 1) / (ulong)entriesPerSector;
-        var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * sectorsPerCluster);
-        if ((PartitionStart + partitionSectors) * (ulong)SectorBytes > (ulong)MaximumDiskBytes)
-            throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
-        if (partitionSectors > uint.MaxValue || PartitionStart + partitionSectors > (ulong)uint.MaxValue + 1)
-            throw new Fat32CapacityException("MBR sector address limit exceeded.");
-
-        fatStart = (long)(PartitionStart + ReservedSectors) * SectorBytes;
-        fatLength = (long)fatSectors * SectorBytes;
-        dataStart = fatStart + 2 * fatLength;
-        Length = checked((long)(PartitionStart + partitionSectors) * SectorBytes);
-        allocations = allocated.ToArray();
-
+    private Extent[] BuildExtents(List<DirectoryLayout> directories, byte[] volumeLabel)
+    {
         var dataExtents = new List<Extent>();
         foreach (var directory in directories)
         {
@@ -116,11 +136,30 @@ public sealed class Fat32Disk : VirtualFile
                 if (child.Node is VirtualFile file && child.Size != 0)
                     dataExtents.Add(new Extent(ClusterOffset(child.Cluster), child.Size, null, file));
         }
-        extents = dataExtents.OrderBy(e => e.Start).ToArray();
+        return dataExtents.OrderBy(e => e.Start).ToArray();
+    }
 
-        mbr = MakeMbr((uint)partitionSectors);
-        boot = MakeBoot((uint)partitionSectors, (uint)fatSectors, rootLayout.Cluster, volumeLabel, volumeId);
-        fsInfo = MakeFsInfo(clusterCount - (uint)usedClusters, (uint)nextCluster);
+    /// <summary>Volume sizes derived from the number of clusters in use, with capacity limits enforced.</summary>
+    private readonly record struct Geometry(uint TotalClusters, uint FatSectors, uint PartitionSectors,
+        long FatStart, long FatLength, long DataStart, long DiskBytes)
+    {
+        public static Geometry For(ulong usedClusters)
+        {
+            var totalClusters = Math.Max((ulong)MinimumClusters, checked(usedClusters + ExtraFreeClusters));
+            if (totalClusters > MaximumClusters)
+                throw new InvalidDataException("FAT32 cluster limit exceeded.");
+            var entriesPerSector = SectorSize / sizeof(uint);
+            var fatSectors = (totalClusters + 2 + (ulong)entriesPerSector - 1) / (ulong)entriesPerSector;
+            var partitionSectors = checked((ulong)ReservedSectors + 2 * fatSectors + totalClusters * SectorsPerCluster);
+            if ((PartitionStart + partitionSectors) * (ulong)SectorSize > (ulong)MaximumDiskBytes)
+                throw new Fat32CapacityException($"The virtual library exceeds the {SectorSize}-byte-sector USB disk capacity.");
+            if (partitionSectors > uint.MaxValue || PartitionStart + partitionSectors > (ulong)uint.MaxValue + 1)
+                throw new Fat32CapacityException("MBR sector address limit exceeded.");
+            var fatStart = (long)(PartitionStart + ReservedSectors) * SectorSize;
+            var fatLength = (long)fatSectors * SectorSize;
+            return new Geometry((uint)totalClusters, (uint)fatSectors, (uint)partitionSectors, fatStart, fatLength,
+                fatStart + 2 * fatLength, checked((long)(PartitionStart + partitionSectors) * SectorSize));
+        }
     }
 
     public override async ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
@@ -170,15 +209,15 @@ public sealed class Fat32Disk : VirtualFile
         return count;
     }
 
-    private long ClusterOffset(uint cluster) => dataStart + ((long)cluster - 2) * clusterSize;
+    private long ClusterOffset(uint cluster) => dataStart + ((long)cluster - 2) * ClusterSize;
 
-    private uint Allocate(long bytes, ref ulong nextCluster, List<Allocation> allocations)
+    private static uint Allocate(long bytes, ref ulong nextCluster, List<Allocation> allocations)
     {
-        var count = ((ulong)bytes + (ulong)clusterSize - 1) / (ulong)clusterSize;
+        var count = ((ulong)bytes + (ulong)ClusterSize - 1) / (ulong)ClusterSize;
         if (count == 0 || nextCluster + count - 2 > MaximumClusters)
             throw new InvalidDataException("FAT32 cluster limit exceeded.");
-        if (nextCluster + count - 2 > (ulong)(MaximumDiskBytes / clusterSize))
-            throw new Fat32CapacityException($"The virtual library exceeds the {SectorBytes}-byte-sector USB disk capacity.");
+        if (nextCluster + count - 2 > (ulong)(MaximumDiskBytes / ClusterSize))
+            throw new Fat32CapacityException($"The virtual library exceeds the {SectorSize}-byte-sector USB disk capacity.");
         var start = (uint)nextCluster;
         allocations.Add(new Allocation(start, (uint)count));
         nextCluster += count;
@@ -193,6 +232,10 @@ public sealed class Fat32Disk : VirtualFile
             source.AsMemory((int)(from - start), (int)(to - from)).CopyTo(buffer[(int)(from - offset)..]);
     }
 
+    /// <summary>
+    /// Writes the part of one FAT copy that overlaps the buffer. Files are contiguous, so every entry is
+    /// either free (already zero in the cleared buffer), the next cluster number, or an end-of-chain mark.
+    /// </summary>
     private void RenderFat(long offset, Memory<byte> buffer, long start)
     {
         var from = Math.Max(offset, start);
@@ -200,44 +243,60 @@ public sealed class Fat32Disk : VirtualFile
         if (from >= to)
             return;
 
-        var firstEntry = (uint)((from - start) / 4);
+        var target = buffer.Span.Slice((int)(from - offset), (int)(to - from));
+        var entry = (uint)((from - start) / 4);
+        var skew = (int)((from - start) % 4);
         var low = 0;
         var high = allocations.Length;
         while (low < high)
         {
             var mid = low + (high - low) / 2;
-            if ((ulong)allocations[mid].Start + allocations[mid].Count <= firstEntry)
+            if ((ulong)allocations[mid].Start + allocations[mid].Count <= entry)
                 low = mid + 1;
             else
                 high = mid;
         }
         var allocationIndex = low;
-        var span = buffer.Span;
-        for (var position = from; position < to;)
+        Span<byte> scratch = stackalloc byte[4];
+        if (skew != 0)
         {
-            var relative = position - start;
-            var entry = (uint)(relative / 4);
-            while (allocationIndex < allocations.Length &&
-                   (ulong)allocations[allocationIndex].Start + allocations[allocationIndex].Count <= entry)
-                allocationIndex++;
-            uint value = entry switch
-            {
-                0 => 0x0FFFFFF8,
-                1 => 0x0FFFFFFF,
-                _ => 0
-            };
-            if (allocationIndex < allocations.Length)
-            {
-                var allocation = allocations[allocationIndex];
-                if (entry >= allocation.Start && (ulong)entry < (ulong)allocation.Start + allocation.Count)
-                    value = entry == allocation.Start + allocation.Count - 1 ? 0x0FFFFFFF : entry + 1;
-            }
-            var byteIndex = (int)(relative % 4);
-            var n = (int)Math.Min(4 - byteIndex, to - position);
-            for (var j = 0; j < n; j++)
-                span[(int)(position - offset) + j] = (byte)(value >> (8 * (byteIndex + j)));
-            position += n;
+            BinaryPrimitives.WriteUInt32LittleEndian(scratch, FatEntry(entry++, ref allocationIndex));
+            var head = scratch[skew..];
+            if (head.Length > target.Length)
+                head = head[..target.Length];
+            head.CopyTo(target);
+            target = target[head.Length..];
         }
+        for (; target.Length >= 4; target = target[4..])
+        {
+            // Nothing is allocated past the last file, and the buffer is already zero there.
+            if (allocationIndex >= allocations.Length && entry > 1)
+                return;
+            BinaryPrimitives.WriteUInt32LittleEndian(target, FatEntry(entry++, ref allocationIndex));
+        }
+        if (!target.IsEmpty)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(scratch, FatEntry(entry, ref allocationIndex));
+            scratch[..target.Length].CopyTo(target);
+        }
+    }
+
+    /// <summary>The value of one FAT entry; <paramref name="allocationIndex"/> follows ascending entries.</summary>
+    private uint FatEntry(uint entry, ref int allocationIndex)
+    {
+        if (entry == 0)
+            return 0x0FFFFFF8;
+        if (entry == 1)
+            return 0x0FFFFFFF;
+        while (allocationIndex < allocations.Length &&
+               (ulong)allocations[allocationIndex].Start + allocations[allocationIndex].Count <= entry)
+            allocationIndex++;
+        if (allocationIndex >= allocations.Length)
+            return 0;
+        var allocation = allocations[allocationIndex];
+        if (entry < allocation.Start)
+            return 0;
+        return entry == allocation.Start + allocation.Count - 1 ? 0x0FFFFFFF : entry + 1;
     }
 
     private byte[] MakeMbr(uint partitionSectors)
@@ -270,7 +329,7 @@ public sealed class Fat32Disk : VirtualFile
         result[0] = 0xEB; result[1] = 0x58; result[2] = 0x90;
         Encoding.ASCII.GetBytes("MSWIN4.1").CopyTo(result, 3);
         Write16(result, 11, (ushort)SectorBytes);
-        result[13] = sectorsPerCluster;
+        result[13] = SectorsPerCluster;
         Write16(result, 14, (ushort)ReservedSectors);
         result[16] = 2;
         result[21] = 0xF8;

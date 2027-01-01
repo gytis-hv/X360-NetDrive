@@ -1,5 +1,5 @@
 [Unit]
-Description=X360-NetDrive independent Wi-Fi setup
+Description=X360-NetDrive Wi-Fi and address setup
 Wants=NetworkManager.service
 After=NetworkManager.service
 Before=network-online.target
@@ -7,7 +7,7 @@ Before=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/bin/x360-netdrive.sh --wifi-only
+ExecStart=/usr/local/bin/x360-netdrive-wifi.sh
 Restart=on-failure
 RestartSec=15
 TimeoutStartSec=60

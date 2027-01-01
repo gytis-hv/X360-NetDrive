@@ -5,3 +5,10 @@
 WIFI_SSID="Your_WiFi_Name"
 WIFI_PASSWORD="Your_WiFi_Password"
 WIFI_COUNTRY="US"
+
+# Network address. "dhcp" takes one from your router. To fix it instead, give the address
+# with its prefix length, for example "192.168.1.60/24" (/24 is netmask 255.255.255.0), and
+# your router's address as the gateway. IP_DNS is optional and defaults to the gateway.
+IP_ADDRESS="dhcp"
+IP_GATEWAY=""
+IP_DNS=""

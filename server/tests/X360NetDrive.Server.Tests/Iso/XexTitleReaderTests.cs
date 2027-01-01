@@ -304,6 +304,57 @@ public sealed class XexTitleReaderTests
     }
 
     [Theory]
+    [InlineData(1500, false)]
+    [InlineData(1500, true)]
+    [InlineData(60000, false)]
+    [InlineData(60000, true)]
+    public async Task ReadAsync_LongChainsOfBlocksOfAnySizeDecodeTheTitle(int blockBytes, bool encrypted)
+    {
+        // Some 600 KB of image in blocks of 1.5 KB (hundreds of them) or 60 KB: every block is read, checked against the hash
+        // its predecessor declared and decrypted with the one cipher, and the compressed stream outgrows its first buffer.
+        const string title = "Long chain title";
+        var executable = XexTitleFixtures.CreateLzxExecutable(title, blockType: 3, windowBits: 16,
+            encrypted: encrypted, trailingBytes: 600_000, blockBytes: blockBytes);
+        var file = new MemoryVirtualFile("default.xex", executable, DateTimeOffset.UnixEpoch);
+
+        var result = await XexTitleReader.ReadAsync(file, XexTitleFixtures.DefaultTitleId);
+
+        Assert.Equal(title, result.Title);
+        Assert.Null(result.Warning);
+    }
+
+    [Fact]
+    public async Task ReadAsync_AChainWhoseLastBlockIsCorruptStillWarnsWhateverTheResourceNeeds()
+    {
+        // The title lies in the first frame, but the whole chain is checked: a damaged tail is reported, as it always was.
+        var executable = XexTitleFixtures.CreateLzxExecutable("Damaged tail", blockType: 3, windowBits: 16,
+            trailingBytes: 100_000, blockBytes: 8000);
+        executable[^10] ^= 0x5A;
+        var file = new MemoryVirtualFile("default.xex", executable, DateTimeOffset.UnixEpoch);
+
+        var result = await XexTitleReader.ReadAsync(file, XexTitleFixtures.DefaultTitleId);
+
+        Assert.Null(result.Title);
+        Assert.Contains("checksum", result.Warning);
+    }
+
+    [Fact]
+    public void PooledBuffer_KeepsEverythingWrittenAsItGrows()
+    {
+        var expected = new byte[700_000];
+        new Random(360).NextBytes(expected);
+        var buffer = new PooledBuffer();
+
+        for (int at = 0; at < expected.Length; at += 70_001)
+            buffer.Write(expected.AsSpan(at, Math.Min(70_001, expected.Length - at)));
+
+        Assert.True(expected.AsSpan().SequenceEqual(buffer.Written));
+        buffer.Dispose();
+        buffer.Dispose(); // Returning twice must not hand the same array out twice.
+        Assert.Equal(0, buffer.Written.Length);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ReadAsync_EncryptedLzxLinkedBlocksDecodeUtf8TitleWithoutChangingSource(bool devkit)

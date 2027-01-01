@@ -10,28 +10,8 @@ permissions:
 
 jobs:
   checks:
-    name: Test server and Pi scripts
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Test server
-        run: dotnet test server/X360-NetDrive.slnx --configuration Release
-      - name: Test Pi scripts
-        run: |
-          python3 -m unittest discover -s rpi/tests -p 'test_*.py' -v
-          for script in rpi/build_image.sh rpi/scripts/*.sh; do
-            bash -n "$script"
-          done
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.x'
-          cache: false
-      - name: Test Pi controller
-        working-directory: rpi/control
-        run: go test -race ./...
+    name: Checks
+    uses: ./.github/workflows/ci.yml
 
   server:
     name: Server ${{ matrix.rid }}
@@ -52,9 +32,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Publish self-contained executable
         shell: bash
         run: |
@@ -64,15 +41,22 @@ jobs:
             -p:DebugType=none -p:DebugSymbols=false --output publish
       - name: Smoke-test executable in isolation
         shell: bash
-        run: python .github/scripts/smoke-server.py 'publish/${{ matrix.executable }}'
+        run: dotnet run --project server/tests/X360NetDrive.Server.Smoke --configuration Release -- 'publish/${{ matrix.executable }}'
       - name: Package executable and notices
-        shell: bash
+        shell: pwsh
         run: |
-          mkdir bundle artifacts
-          cp 'publish/${{ matrix.executable }}' publish/THIRD_PARTY_NOTICES.md bundle/
-          cd bundle
-          python -m zipfile -c '../artifacts/x360-netdrive-server-${{ matrix.rid }}.zip' \
-            '${{ matrix.executable }}' THIRD_PARTY_NOTICES.md
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::Open(
+            (Join-Path $PWD 'artifacts/x360-netdrive-server-${{ matrix.rid }}.zip'), 'Create')
+          try {
+            foreach ($name in @('${{ matrix.executable }}', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, (Join-Path $PWD "publish/$name"), $name) | Out-Null
+            }
+          } finally {
+            $archive.Dispose()
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: server-${{ matrix.rid }}

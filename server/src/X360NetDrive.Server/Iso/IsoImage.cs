@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 using X360NetDrive.Server.Storage;
 
@@ -6,6 +7,9 @@ namespace X360NetDrive.Server.Iso;
 
 public sealed class IsoImage
 {
+    private const uint DiscSetKey = 0x000406ff;
+    private const uint ExecutionInfoKey = 0x00040006;
+
     public required SliceVirtualFile Partition { get; init; }
     public required VirtualDirectory Root { get; init; }
     public required uint TitleId { get; init; }
@@ -26,12 +30,23 @@ public sealed class IsoImage
     public uint[] DiscMediaIds { get; init; } = [];
     public string? DiscSetWarning { get; init; }
 
-    public static async Task<IsoImage> OpenAsync(VirtualFile source, CancellationToken cancellationToken = default,
-        bool readTitle = true)
+    /// <summary>
+    /// Identifies the image by content, wherever it is stored: SHA-256 over the volume descriptor and
+    /// blocks sampled across the game partition.
+    /// </summary>
+    public required string Fingerprint { get; init; }
+
+    internal const string PartitionName = "game-partition";
+
+    /// <summary>The offsets at which a disc image may hold its XDVDFS game partition.</summary>
+    internal static readonly long[] PartitionOffsets = [0, 0xFD90000, 0x2080000];
+
+    public static async Task<IsoImage> OpenAsync(VirtualFile source, bool readTitle = true,
+        CancellationToken cancellationToken = default)
     {
         var descriptor = new byte[2048];
         long? found = null;
-        foreach (var offset in new long[] { 0, 0xFD90000, 0x2080000 })
+        foreach (var offset in PartitionOffsets)
         {
             if (source.Length < offset + 0x10800)
                 continue;
@@ -44,82 +59,67 @@ public sealed class IsoImage
         }
         if (found is not long partitionOffset)
             throw new InvalidDataException("No XDVDFS descriptor was found at a supported Xbox ISO partition offset.");
-        var partition = new SliceVirtualFile("game-partition", source, partitionOffset, source.Length - partitionOffset);
-        var reader = new DirectoryReader(partition, cancellationToken);
-        var root = await reader.ReadAsync("", BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(20)),
-            BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(24)), 0);
+        var partition = new SliceVirtualFile(PartitionName, source, partitionOffset, source.Length - partitionOffset);
+        string fingerprint = await ComputeFingerprintAsync(partition, descriptor, cancellationToken);
+        var root = await ReadRootAsync(partition, descriptor, cancellationToken);
         if (root.Find("default.xex") is not VirtualFile executable)
         {
             if (root.Find("default.xbe") is not VirtualFile xbe)
                 throw new InvalidDataException("The ISO does not contain default.xex or default.xbe.");
-            return await OpenOriginalAsync(partition, root, partitionOffset, xbe, cancellationToken);
+            return await OpenOriginalAsync(partition, root, partitionOffset, xbe, fingerprint, cancellationToken);
         }
-        var prefix = new byte[24];
-        await executable.ReadExactlyAsync(0, prefix, cancellationToken);
-        if (!prefix.AsSpan(0, 4).SequenceEqual("XEX2"u8))
-            throw new InvalidDataException("default.xex is not an Xbox 360 XEX2 executable.");
-        var count = BinaryPrimitives.ReadUInt32BigEndian(prefix.AsSpan(20));
-        if (count > 4096 || 24L + count * 8L > executable.Length)
-            throw new InvalidDataException("Invalid XEX2 optional-header table.");
-        var headers = new byte[checked((int)count * 8)];
-        await executable.ReadExactlyAsync(24, headers, cancellationToken);
-        uint[] discMediaIds = [];
-        string? discSetWarning = null;
-        for (var index = 0; index < count; index++)
+        var headers = await XexHeaders.ReadAsync(executable, "default.xex is not an Xbox 360 XEX2 executable.",
+            "Invalid XEX2 optional-header table.", cancellationToken);
+        var (discMediaIds, discSetWarning) = await ReadDiscSetAsync(executable, headers, cancellationToken);
+        if (headers.Find(ExecutionInfoKey) is not uint infoOffset)
+            throw new InvalidDataException("The XEX does not contain execution metadata.");
+        if ((long)infoOffset + 24 > executable.Length)
+            throw new InvalidDataException("XEX execution metadata lies outside the executable.");
+        var info = new byte[24];
+        await executable.ReadExactlyAsync(infoOffset, info, cancellationToken);
+        uint titleId = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(12));
+        var title = readTitle ? await XexTitleReader.ReadAsync(executable, titleId, cancellationToken) : null;
+        return new IsoImage
         {
-            var at = checked((int)index * 8);
-            if (BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at)) != 0x000406ff)
-                continue;
-            var offset = BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at + 4));
-            if ((long)offset + 4 > executable.Length)
-            {
-                discSetWarning = "Disc-set metadata lies outside the executable.";
-                break;
-            }
-            var sizeBytes = new byte[4];
-            await executable.ReadExactlyAsync(offset, sizeBytes, cancellationToken);
-            uint size = BinaryPrimitives.ReadUInt32BigEndian(sizeBytes);
-            if (size < 4 || (size - 4) % 16 != 0 || size > 4 + 16 * 64 || size > executable.Length - offset)
-            {
-                discSetWarning = "Invalid disc-set metadata.";
-                break;
-            }
-            var entries = new byte[checked((int)size - 4)];
-            await executable.ReadExactlyAsync((long)offset + 4, entries, cancellationToken);
-            discMediaIds = Enumerable.Range(0, entries.Length / 16)
-                .Select(i => BinaryPrimitives.ReadUInt32BigEndian(entries.AsSpan(i * 16 + 12))).ToArray();
-            break;
-        }
-        for (var index = 0; index < count; index++)
-        {
-            var at = checked((int)index * 8);
-            if (BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at)) != 0x00040006)
-                continue;
-            var infoOffset = BinaryPrimitives.ReadUInt32BigEndian(headers.AsSpan(at + 4));
-            if ((long)infoOffset + 24 > executable.Length)
-                throw new InvalidDataException("XEX execution metadata lies outside the executable.");
-            var info = new byte[24];
-            await executable.ReadExactlyAsync(infoOffset, info, cancellationToken);
-            uint titleId = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(12));
-            var title = readTitle ? await XexTitleReader.ReadAsync(executable, titleId, cancellationToken) : null;
-            return new IsoImage
-            {
-                Partition = partition, Root = root, PartitionOffset = partitionOffset,
-                MediaId = BinaryPrimitives.ReadUInt32BigEndian(info),
-                Version = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(4)),
-                BaseVersion = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(8)),
-                TitleId = titleId,
-                Platform = info[16], ExecutableType = info[17],
-                DiscNumber = info[18], DiscCount = info[19],
-                DiscMediaIds = discMediaIds, DiscSetWarning = discSetWarning,
-                DisplayTitle = title?.Title, TitleWarning = title?.Warning, Icon = title?.Icon
-            };
-        }
-        throw new InvalidDataException("The XEX does not contain execution metadata.");
+            Partition = partition, Root = root, PartitionOffset = partitionOffset, Fingerprint = fingerprint,
+            MediaId = BinaryPrimitives.ReadUInt32BigEndian(info),
+            Version = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(4)),
+            BaseVersion = BinaryPrimitives.ReadUInt32BigEndian(info.AsSpan(8)),
+            TitleId = titleId,
+            Platform = info[16], ExecutableType = info[17],
+            DiscNumber = info[18], DiscCount = info[19],
+            DiscMediaIds = discMediaIds, DiscSetWarning = discSetWarning,
+            DisplayTitle = title?.Title, TitleWarning = title?.Warning, Icon = title?.Icon
+        };
+    }
+
+    private static Task<VirtualDirectory> ReadRootAsync(SliceVirtualFile partition, byte[] descriptor,
+        CancellationToken cancellationToken) =>
+        new DirectoryReader(partition, cancellationToken).ReadAsync("",
+            BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(20)),
+            BinaryPrimitives.ReadUInt32LittleEndian(descriptor.AsSpan(24)), 0);
+
+    /// <summary>Reads the optional multi-disc media-ID list; malformed data is reported, not fatal.</summary>
+    private static async Task<(uint[] MediaIds, string? Warning)> ReadDiscSetAsync(VirtualFile executable,
+        XexHeaders headers, CancellationToken cancellationToken)
+    {
+        if (headers.Find(DiscSetKey) is not uint offset)
+            return ([], null);
+        if ((long)offset + 4 > executable.Length)
+            return ([], "Disc-set metadata lies outside the executable.");
+        var sizeBytes = new byte[4];
+        await executable.ReadExactlyAsync(offset, sizeBytes, cancellationToken);
+        uint size = BinaryPrimitives.ReadUInt32BigEndian(sizeBytes);
+        if (size < 4 || (size - 4) % 16 != 0 || size > 4 + 16 * 64 || size > executable.Length - offset)
+            return ([], "Invalid disc-set metadata.");
+        var entries = new byte[checked((int)size - 4)];
+        await executable.ReadExactlyAsync((long)offset + 4, entries, cancellationToken);
+        return (Enumerable.Range(0, entries.Length / 16)
+            .Select(i => BinaryPrimitives.ReadUInt32BigEndian(entries.AsSpan(i * 16 + 12))).ToArray(), null);
     }
 
     private static async Task<IsoImage> OpenOriginalAsync(SliceVirtualFile partition, VirtualDirectory root,
-        long partitionOffset, VirtualFile executable, CancellationToken cancellationToken)
+        long partitionOffset, VirtualFile executable, string fingerprint, CancellationToken cancellationToken)
     {
         const int headerLength = 0x11c;
         const int certificateLength = 92;
@@ -151,7 +151,7 @@ public sealed class IsoImage
         string title = Encoding.Unicode.GetString(certificate, 12, 80).Split('\0')[0].Trim();
         return new IsoImage
         {
-            Partition = partition, Root = root, PartitionOffset = partitionOffset,
+            Partition = partition, Root = root, PartitionOffset = partitionOffset, Fingerprint = fingerprint,
             IsOriginalXbox = true,
             TitleId = BinaryPrimitives.ReadUInt32LittleEndian(certificate.AsSpan(8)),
             MediaId = 0, Version = 0, BaseVersion = 0, Platform = 0, ExecutableType = 0,
@@ -160,6 +160,37 @@ public sealed class IsoImage
             DisplayTitle = title.Length == 0 ? null : title,
             TitleWarning = title.Length == 0 ? "XBE certificate has no title." : null
         };
+    }
+
+    /// <summary>
+    /// Small partitions are hashed whole; larger ones contribute evenly spaced blocks, which costs a handful
+    /// of reads and still tells apart images that share a size and a volume descriptor.
+    /// </summary>
+    private static async Task<string> ComputeFingerprintAsync(VirtualFile partition, byte[] descriptor,
+        CancellationToken cancellationToken)
+    {
+        const int sampleBytes = 4096;
+        const int samples = 16;
+        const int wholeLimit = 1024 * 1024;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(descriptor);
+        if (partition.Length <= wholeLimit)
+        {
+            var all = new byte[(int)partition.Length];
+            await partition.ReadExactlyAsync(0, all, cancellationToken);
+            hash.AppendData(all);
+        }
+        else
+        {
+            var block = new byte[sampleBytes];
+            long last = partition.Length - sampleBytes;
+            for (int sample = 0; sample < samples; sample++)
+            {
+                await partition.ReadExactlyAsync(last / (samples - 1) * sample, block, cancellationToken);
+                hash.AppendData(block);
+            }
+        }
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private sealed class DirectoryReader(VirtualFile partition, CancellationToken cancellationToken)
@@ -197,9 +228,9 @@ public sealed class IsoImage
                 var childName = Encoding.Latin1.GetString(table, at + 14, nameLength);
                 var childSector = BinaryPrimitives.ReadUInt32LittleEndian(table.AsSpan(at + 4));
                 var childSize = BinaryPrimitives.ReadUInt32LittleEndian(table.AsSpan(at + 8));
-                VirtualNode child = (table[at + 12] & 0x10) != 0
-                    ? await ReadAsync(childName, childSector, childSize, depth + 1)
-                    : new SliceVirtualFile(childName, partition, (long)childSector * 2048, childSize);
+                VirtualNode child = (table[at + 12] & 0x10) == 0
+                    ? new SliceVirtualFile(childName, partition, (long)childSector * 2048, childSize)
+                    : await ReadAsync(childName, childSector, childSize, depth + 1);
                 directory.Add(child);
                 var left = BinaryPrimitives.ReadUInt16LittleEndian(table.AsSpan(at));
                 var right = BinaryPrimitives.ReadUInt16LittleEndian(table.AsSpan(at + 2));

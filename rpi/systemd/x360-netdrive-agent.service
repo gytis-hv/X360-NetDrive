@@ -1,0 +1,23 @@
+[Unit]
+Description=X360-NetDrive agent: presents a server's library to the Xbox as a USB drive
+After=network.target
+# The key is read from the boot partition, and an agent that finds none there does not start again.
+RequiresMountsFor=/boot/firmware
+
+[Service]
+ExecStart=/usr/local/bin/x360-netdrive-agent
+# Take the USB drive away if the agent died before it could.
+ExecStopPost=-/sbin/modprobe -r g_mass_storage
+Restart=always
+RestartSec=5
+# 78: the key file on the SD card is missing or invalid, which a restart cannot fix.
+RestartPreventExitStatus=78
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

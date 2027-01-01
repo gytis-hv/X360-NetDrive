@@ -226,7 +226,7 @@ internal static class XexTitleFixtures
 
     internal static byte[] CreateLzxExecutable(string title, int blockType, int windowBits,
         int resourceStart = 65519, bool translate = false, bool encrypted = false,
-        int trailingBytes = 32768, string? fault = null)
+        int trailingBytes = 32768, string? fault = null, int blockBytes = 32768)
     {
         byte[] resource = CreateXdbf((1, title));
         if (translate)
@@ -252,7 +252,7 @@ internal static class XexTitleFixtures
         int nextSize = 0;
         for (int end = lzx.Length; end > 0;)
         {
-            int start = Math.Max(0, end - 32768);
+            int start = Math.Max(0, end - blockBytes);
             byte[] block = FrameLzxBlock(lzx[start..end], (uint)nextSize, hash, null);
             hash = SHA1.HashData(block);
             nextSize = block.Length;

@@ -8,9 +8,12 @@
 
   <ItemGroup>
     <PackageReference Include="RecursiveAI.OneCompress" Version="1.2.0" />
+    <PackageReference Include="Spectre.Console" Version="0.58.0" />
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\..\..\LICENSE" Link="LICENSE"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\THIRD_PARTY_NOTICES.md" Link="THIRD_PARTY_NOTICES.md"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

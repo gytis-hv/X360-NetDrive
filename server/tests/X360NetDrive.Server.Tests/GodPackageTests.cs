@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using X360NetDrive.Server.God;
 using X360NetDrive.Server.Storage;
+using static X360NetDrive.Server.Tests.GodPackageFixtures;
 
 namespace X360NetDrive.Server.Tests;
 
@@ -12,6 +13,8 @@ public sealed class GodPackageTests
     private const int BlocksPerGroup = 0xCC;
     private const int GroupsPerPart = 0xCB;
     private const int GroupBytes = BlocksPerGroup * BlockSize;
+    /// <summary>The scan reads and hashes this many bytes (several groups) at a time.</summary>
+    private const int BatchBytes = SvodHashIndex.GroupsPerBatch * GroupBytes;
     private const long PartBytes = (long)GroupsPerPart * GroupBytes;
     private const uint TitleId = 0x1234ABCD;
     private const uint MediaId = 0x55667788;
@@ -25,7 +28,7 @@ public sealed class GodPackageTests
     {
         var source = CreatePartition(PartBytes + 0x2000, includeMarkers: true);
         using var temporary = new TemporaryDirectory();
-        using var package = await GodPackage.CreateAsync(source, "Synthetic Title", TitleId, MediaId,
+        using var package = await CreateGodAsync(source, "Synthetic Title", TitleId, MediaId,
             temporary.Path, version: 0x01020304, baseVersion: 0xA0B0C0D0,
             discNumber: 2, discCount: 3, platform: 0x11, executableType: 0x22);
 
@@ -81,7 +84,7 @@ public sealed class GodPackageTests
     {
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
-        using var package = await GodPackage.CreateAsync(source, "Original Title", TitleId, MediaId,
+        using var package = await CreateGodAsync(source, "Original Title", TitleId, MediaId,
             temporary.Path, originalXbox: true);
         var expectedPath = $"0000000000000000/{TitleId:X8}/00005000/{TitleId:X8}";
         var headerFile = Assert.IsAssignableFrom<VirtualFile>(package.ContentRoot.Find(expectedPath));
@@ -105,8 +108,8 @@ public sealed class GodPackageTests
         using var temporary = new TemporaryDirectory();
         var callerFile = Path.Combine(temporary.Path, "caller-owned.txt");
         await File.WriteAllTextAsync(callerFile, "preserve");
-        var first = await GodPackage.CreateAsync(source, "First", TitleId, MediaId, temporary.Path);
-        var second = await GodPackage.CreateAsync(source, "Second", TitleId + 1, MediaId + 1, temporary.Path);
+        var first = await CreateGodAsync(source, "First", TitleId, MediaId, temporary.Path);
+        var second = await CreateGodAsync(source, "Second", TitleId + 1, MediaId + 1, temporary.Path);
         try
         {
             Assert.Equal(2, Directory.GetFiles(temporary.Path, "*.hashes").Length);
@@ -131,8 +134,8 @@ public sealed class GodPackageTests
     {
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
-        using var package = await GodPackage.CreateAsync(source, "Defaults", TitleId, MediaId,
-            temporary.Path, CancellationToken.None);
+        using var package = await CreateGodAsync(source, "Defaults", TitleId, MediaId,
+            temporary.Path, cancellationToken: CancellationToken.None);
         var header = Assert.IsAssignableFrom<VirtualFile>(
             package.ContentRoot.Find($"0000000000000000/{TitleId:X8}/00007000/{MediaId:X8}"));
         var bytes = await ReadAsync(header, 0x358, 16);
@@ -149,7 +152,7 @@ public sealed class GodPackageTests
         var source = new CountingVirtualFile(CreatePartition(0x12000));
         using var temporary = new TemporaryDirectory();
         string firstIdentity;
-        using (var first = await GodPackage.CreateAsync(source, "Cached", TitleId, MediaId,
+        using (var first = await CreateGodAsync(source, "Cached", TitleId, MediaId,
                    temporary.Path, cacheKey: "auto-library:fixture-v1"))
         {
             firstIdentity = first.ContentIdentity;
@@ -158,7 +161,7 @@ public sealed class GodPackageTests
 
         source.Reads.Clear();
         var scan = new CountingVirtualFile(CreatePartition(0x12000));
-        using var reused = await GodPackage.CreateAsync(source, "Cached", TitleId, MediaId,
+        using var reused = await CreateGodAsync(source, "Cached", TitleId, MediaId,
             temporary.Path, cacheKey: "auto-library:fixture-v1", scanPartition: scan);
 
         Assert.Equal(firstIdentity, reused.ContentIdentity);
@@ -181,23 +184,25 @@ public sealed class GodPackageTests
             new MemoryVirtualFile("scan-partition.iso", scanBytes, Modified));
         using var temporary = new TemporaryDirectory();
 
-        using var package = await GodPackage.CreateAsync(source, "Multi Group", TitleId, MediaId,
+        using var package = await CreateGodAsync(source, "Multi Group", TitleId, MediaId,
             temporary.Path, scanPartition: scan);
 
         Assert.False(scan.IsDisposed);
-        Assert.Equal(new[]
+        // Every byte of the scan partition is read exactly once, in order; the chunking is an implementation detail.
+        long nextOffset = 0;
+        foreach (var (offset, length) in scan.Reads)
         {
-            (0L, GroupBytes),
-            ((long)GroupBytes, GroupBytes),
-            (2L * GroupBytes, 0x1800)
-        }, scan.Reads);
+            Assert.Equal(nextOffset, offset);
+            nextOffset += length;
+        }
+        Assert.Equal(sourceBytes.Length, nextOffset);
 
         scan.Dispose();
         Assert.True(scan.IsDisposed);
-        using var scanReference = await GodPackage.CreateAsync(
+        using var scanReference = await CreateGodAsync(
             new MemoryVirtualFile("scan-reference.iso", scanBytes, Modified),
             "Multi Group", TitleId, MediaId, temporary.Path);
-        using var sourceReference = await GodPackage.CreateAsync(source, "Multi Group", TitleId, MediaId,
+        using var sourceReference = await CreateGodAsync(source, "Multi Group", TitleId, MediaId,
             temporary.Path);
         Assert.Equal(scanReference.ContentIdentity, package.ContentIdentity);
         Assert.NotEqual(sourceReference.ContentIdentity, package.ContentIdentity);
@@ -208,6 +213,27 @@ public sealed class GodPackageTests
         Assert.Equal(expected, await ReadAsync(data, 0, expected.Length));
     }
 
+    [Theory]
+    [InlineData(2 * GroupBytes + 0x1800)] // within one scan batch
+    [InlineData(BatchBytes + 0x1800)]     // crosses a batch boundary
+    public async Task CreateAsync_HashesZeroPaddingLikeAnyOtherBlock(int length)
+    {
+        var bytes = CreatePatternedPartitionBytes(length);
+        // Whole zero blocks straddling a group boundary, and a zero tail whose last block is only half
+        // size: it must hash by its own length, not as the all-zero full block.
+        Array.Clear(bytes, GroupBytes - 3 * BlockSize, 6 * BlockSize);
+        Array.Clear(bytes, bytes.Length - 0x1800, 0x1800);
+        var source = new MemoryVirtualFile("zero-padded.iso", bytes, Modified);
+        using var temporary = new TemporaryDirectory();
+
+        using var package = await CreateGodAsync(source, "Zero Padding", TitleId, MediaId, temporary.Path);
+
+        var data = Assert.IsAssignableFrom<VirtualFile>(package.ContentRoot.Find(
+            $"0000000000000000/{TitleId:X8}/00007000/{MediaId:X8}.data/Data0000"));
+        var expected = BuildExpectedSvodPart(bytes, bytes);
+        Assert.Equal(expected, await ReadAsync(data, 0, expected.Length));
+    }
+
     [Fact]
     public async Task CreateAsync_ValidatesOriginalPartitionDescriptorInsteadOfScanDescriptor()
     {
@@ -215,7 +241,7 @@ public sealed class GodPackageTests
         var scan = new CountingVirtualFile(CreatePartition(0x12000));
         using var temporary = new TemporaryDirectory();
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => GodPackage.CreateAsync(
+        await Assert.ThrowsAsync<InvalidDataException>(() => CreateGodAsync(
             source, "Invalid Original", TitleId, MediaId, temporary.Path, scanPartition: scan));
 
         Assert.Empty(scan.Reads);
@@ -229,7 +255,7 @@ public sealed class GodPackageTests
         var scan = new CountingVirtualFile(CreatePartition(0x11800));
         using var temporary = new TemporaryDirectory();
 
-        await Assert.ThrowsAsync<ArgumentException>(() => GodPackage.CreateAsync(
+        await Assert.ThrowsAsync<ArgumentException>(() => CreateGodAsync(
             source, "Mismatched Scan", TitleId, MediaId, temporary.Path, scanPartition: scan));
 
         Assert.Empty(scan.Reads);
@@ -243,7 +269,7 @@ public sealed class GodPackageTests
         using var temporary = new TemporaryDirectory();
         var scan = new ReadAheadObservingVirtualFile(
             CreatePartition(PartBytes + 0x1800), temporary.Path, PartBytes);
-        var creation = GodPackage.CreateAsync(source, "Read Ahead", TitleId, MediaId,
+        var creation = CreateGodAsync(source, "Read Ahead", TitleId, MediaId,
             temporary.Path, scanPartition: scan);
 
         long lengthAtSecondGroupStart;
@@ -266,12 +292,12 @@ public sealed class GodPackageTests
     [Fact]
     public async Task CreateAsync_ReadFailureDrainsScanReadAndRemovesUnpublishedCache()
     {
-        var sourceBytes = CreatePatternedPartitionBytes(checked(2 * GroupBytes + 0x1800));
+        var sourceBytes = CreatePatternedPartitionBytes(checked(BatchBytes + 0x1800)); // two batches: the second is read ahead
         var source = new MemoryVirtualFile("source-partition.iso", sourceBytes, Modified);
         using var temporary = new TemporaryDirectory();
         var scan = new FailingReadVirtualFile(
             new MemoryVirtualFile("scan-partition.iso", sourceBytes, Modified));
-        var creation = GodPackage.CreateAsync(source, "Read Failure", TitleId, MediaId,
+        var creation = CreateGodAsync(source, "Read Failure", TitleId, MediaId,
             temporary.Path, cacheKey: "read-failure", scanPartition: scan);
 
         await scan.FailingReadStarted.WaitAsync(TimeSpan.FromSeconds(10));
@@ -293,13 +319,13 @@ public sealed class GodPackageTests
     [Fact]
     public async Task CreateAsync_CancellationDrainsScanReadAndRemovesUnpublishedCache()
     {
-        var sourceBytes = CreatePatternedPartitionBytes(checked(2 * GroupBytes + 0x1800));
+        var sourceBytes = CreatePatternedPartitionBytes(checked(BatchBytes + 0x1800)); // two batches: the second is read ahead
         var source = new MemoryVirtualFile("source-partition.iso", sourceBytes, Modified);
         using var temporary = new TemporaryDirectory();
         using var cancellation = new CancellationTokenSource();
         var scan = new CancellableReadVirtualFile(
             new MemoryVirtualFile("scan-partition.iso", sourceBytes, Modified));
-        var creation = GodPackage.CreateAsync(source, "Read Cancellation", TitleId, MediaId,
+        var creation = CreateGodAsync(source, "Read Cancellation", TitleId, MediaId,
             temporary.Path, cacheKey: "read-cancellation", scanPartition: scan,
             cancellationToken: cancellation.Token);
 
@@ -320,26 +346,230 @@ public sealed class GodPackageTests
         Assert.Empty(Directory.GetFiles(temporary.Path));
     }
 
-    [Fact]
-    public async Task CreateAsync_RejectsPersistentHashIndexWithInvalidChecksum()
+    [Theory]
+    [InlineData(0)]    // the master table
+    [InlineData(4096)] // a group table
+    [InlineData(-33)]  // the last hashed byte
+    [InlineData(-1)]   // the checksum itself
+    public async Task CreateAsync_VerifiesPersistentHashIndexChecksumOnFirstIndexRead(int corruptAt)
     {
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
-        using (await GodPackage.CreateAsync(source, "Cached", TitleId, MediaId,
+        using (await CreateGodAsync(source, "Cached", TitleId, MediaId,
                    temporary.Path, cacheKey: "auto-library:corruptible"))
         {
         }
 
         var cache = Assert.Single(Directory.GetFiles(temporary.Path, "*.hashes"));
         var contents = await File.ReadAllBytesAsync(cache);
-        contents[0] ^= 0x80;
+        contents[corruptAt < 0 ? contents.Length + corruptAt : corruptAt] ^= 0x80;
         await File.WriteAllBytesAsync(cache, contents);
 
-        var error = await Assert.ThrowsAsync<InvalidDataException>(() => GodPackage.CreateAsync(
-            source, "Cached", TitleId, MediaId, temporary.Path, cacheKey: "auto-library:corruptible"));
+        // Loading checks only the length, so starting with a large library does not read every index in full.
+        using var package = await CreateGodAsync(source, "Cached", TitleId, MediaId,
+            temporary.Path, cacheKey: "auto-library:corruptible");
+        var header = Assert.IsAssignableFrom<VirtualFile>(package.ContentRoot.Find(
+            $"0000000000000000/{TitleId:X8}/00007000/{MediaId:X8}"));
+        Assert.Equal(16, (await ReadAsync(header, 0, 16)).Length); // not an index read
 
-        Assert.Contains("checksum", error.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Single(Directory.GetFiles(temporary.Path, "*.hashes"));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => ReadAsync(Part0(package), 0, 16));
+        Assert.Contains("damaged", error.Message, StringComparison.OrdinalIgnoreCase);
+        // The damage is remembered rather than retried, and the index is discarded so the next start rebuilds it.
+        await Assert.ThrowsAsync<InvalidDataException>(() => ReadAsync(Part0(package), 0, 16));
+        Assert.Empty(Directory.GetFiles(temporary.Path, "*.hashes"));
+
+        using var rebuilt = await CreateGodAsync(source, "Cached", TitleId, MediaId,
+            temporary.Path, cacheKey: "auto-library:corruptible");
+        Assert.Equal(16, (await ReadAsync(Part0(rebuilt), 0, 16)).Length);
+    }
+
+    [Fact]
+    public async Task CreateAsync_RebuildsASavedHashIndexOfTheWrongLength()
+    {
+        var source = CreatePartition(0x12000);
+        using var temporary = new TemporaryDirectory();
+        byte[] whole;
+        string cache;
+        using (var first = await CreateGodAsync(source, "Cached", TitleId, MediaId, temporary.Path, cacheKey: "truncated"))
+        {
+            cache = first.IndexPath;
+            whole = await File.ReadAllBytesAsync(cache);
+        }
+        await File.WriteAllBytesAsync(cache, whole[..^1]);
+
+        using var package = await CreateGodAsync(source, "Cached", TitleId, MediaId, temporary.Path, cacheKey: "truncated");
+
+        Assert.Equal(whole, await File.ReadAllBytesAsync(cache));
+        Assert.Equal(16, (await ReadAsync(Part0(package), 0, 16)).Length);
+        Assert.Equal(cache, Assert.Single(Directory.GetFiles(temporary.Path, "*.hashes")));
+    }
+
+    [Fact]
+    public async Task CreateAsync_ServesSavedHashIndexToConcurrentFirstReaders()
+    {
+        var source = CreatePartition(0x12000);
+        using var temporary = new TemporaryDirectory();
+        byte[] expected;
+        using (var first = await CreateGodAsync(source, "Cached", TitleId, MediaId,
+                   temporary.Path, cacheKey: "auto-library:saved"))
+            expected = await ReadAsync(Part0(first), 0, 3 * BlockSize);
+
+        using var reused = await CreateGodAsync(source, "Cached", TitleId, MediaId,
+            temporary.Path, cacheKey: "auto-library:saved");
+        var reads = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => ReadAsync(Part0(reused), 0, 3 * BlockSize)));
+
+        Assert.All(reads, read => Assert.Equal(expected, read));
+    }
+
+    [Fact]
+    public async Task CreateAsync_BuildGateLetsOnlyOneIndexScanRunAtATime()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var gate = new SemaphoreSlim(1, 1);
+        var firstScan = new BlockedReadVirtualFile(CreatePartition(0x12000));
+        var secondScan = new BlockedReadVirtualFile(CreatePartition(0x12000));
+        var first = CreateGodAsync(CreatePartition(0x12000), "First", TitleId, MediaId,
+            temporary.Path, scanPartition: firstScan, buildGate: gate);
+        await firstScan.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = CreateGodAsync(CreatePartition(0x12000), "Second", TitleId + 1, MediaId,
+            temporary.Path, scanPartition: secondScan, buildGate: gate);
+
+        // The second scan is queued behind the first; give it every chance to start early.
+        await Task.Delay(200);
+        Assert.False(secondScan.Started.IsCompleted);
+
+        firstScan.Release();
+        using var firstPackage = await first.WaitAsync(TimeSpan.FromSeconds(10));
+        await secondScan.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        secondScan.Release();
+        using var secondPackage = await second.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task CreateAsync_PlaceholderKeyReadsNothingAndCreatesNoFile()
+    {
+        using var temporary = new TemporaryDirectory();
+        var scan = new CountingReadVirtualFile(CreatePartition(0x12000));
+        var options = new SvodIndexOptions(temporary.Path) { CacheKey = "k", ScanPartition = scan, PlaceholderKey = "image-1" };
+        var metadata = new GodMetadata("Placeholder", TitleId, MediaId);
+
+        using var first = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options);
+        using var again = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options);
+        using var other = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata,
+            options with { PlaceholderKey = "image-2" });
+
+        Assert.Equal(0, scan.Reads);
+        Assert.Empty(Directory.GetFiles(temporary.Path));
+        Assert.Equal(IndexOrigin.Placeholder, first.Build.Origin);
+        Assert.Equal(first.ContentIdentity, again.ContentIdentity);
+        Assert.NotEqual(first.ContentIdentity, other.ContentIdentity);
+    }
+
+    [Fact]
+    public async Task CreateAsync_PlaceholderKeyStillUsesASavedIndexAndReportsHowTheIndexWasObtained()
+    {
+        using var temporary = new TemporaryDirectory();
+        var metadata = new GodMetadata("Saved", TitleId, MediaId);
+        var built = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata,
+            new SvodIndexOptions(temporary.Path) { CacheKey = "k" });
+        var saved = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata,
+            new SvodIndexOptions(temporary.Path) { CacheKey = "k", PlaceholderKey = "ignored" });
+        using (built)
+        using (saved)
+        {
+            Assert.Equal(IndexOrigin.Built, built.Build.Origin);
+            Assert.Equal(0x12000, built.Build.BytesScanned);
+            Assert.True(built.Build.Scan > TimeSpan.Zero);
+            Assert.Equal(IndexOrigin.Saved, saved.Build.Origin);
+            Assert.Equal(0, saved.Build.BytesScanned);
+            Assert.Equal(built.ContentIdentity, saved.ContentIdentity);
+            Assert.Equal(built.IndexPath, saved.IndexPath);
+        }
+    }
+
+    [Fact]
+    public async Task CreateAsync_WaitsOutABriefLockOnTheIndexAnotherImageJustSaved()
+    {
+        using var temporary = new TemporaryDirectory();
+        var metadata = new GodMetadata("Shared", TitleId, MediaId);
+        var options = new SvodIndexOptions(temporary.Path) { CacheKey = "k" };
+        using (await GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options))
+        {
+        }
+        string saved = Assert.Single(Directory.GetFiles(temporary.Path, "svod-v1-*.hashes"));
+        // The index is looked for before the build gate, so an identical image saved at that moment may still be held
+        // for a little by a virus scanner or indexer, which refuses to share it.
+        var held = new FileStream(saved, FileMode.Open, FileAccess.Read, FileShare.None);
+        Task<GodPackage> loading;
+        try
+        {
+            loading = GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options);
+            await Task.Delay(250);
+            Assert.False(loading.IsFaulted);
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        using var package = await loading.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(IndexOrigin.Saved, package.Build.Origin);
+    }
+
+    [Fact]
+    public async Task CreateAsync_BuildsAgainWhenTheSavedIndexIsGone()
+    {
+        using var temporary = new TemporaryDirectory();
+        var metadata = new GodMetadata("Gone", TitleId, MediaId);
+        var options = new SvodIndexOptions(temporary.Path) { CacheKey = "k" };
+        using (await GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options))
+        {
+        }
+        File.Delete(Assert.Single(Directory.GetFiles(temporary.Path, "svod-v1-*.hashes")));
+
+        using var package = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options);
+
+        Assert.Equal(IndexOrigin.Built, package.Build.Origin);
+    }
+
+    [Fact]
+    public async Task CreateAsync_UsesTheIndexAnotherServerSavedDuringTheScan()
+    {
+        using var temporary = new TemporaryDirectory();
+        var slowScan = new BlockedReadVirtualFile(CreatePartition(0x12000));
+        var slow = CreateGodAsync(CreatePartition(0x12000), "Shared", TitleId, MediaId,
+            temporary.Path, cacheKey: "shared", scanPartition: slowScan);
+        await slowScan.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        using var fast = await CreateGodAsync(CreatePartition(0x12000), "Shared", TitleId, MediaId,
+            temporary.Path, cacheKey: "shared");
+
+        slowScan.Release();
+        using var late = await slow.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(fast.IndexPath, late.IndexPath);
+        Assert.Equal([fast.IndexPath], Directory.GetFiles(temporary.Path));
+        Assert.Equal(fast.ContentIdentity, late.ContentIdentity);
+        Assert.Equal(await ReadAsync(FirstDataPart(fast), 0, 2 * BlockSize), await ReadAsync(FirstDataPart(late), 0, 2 * BlockSize));
+
+        static VirtualFile FirstDataPart(GodPackage package) => Assert.IsAssignableFrom<VirtualFile>(
+            package.ContentRoot.Find($"0000000000000000/{TitleId:X8}/00007000/{MediaId:X8}.data/Data0000"));
+    }
+
+    [Fact]
+    public async Task CreateAsync_ReleasesBuildGateWhenTheScanIsCancelled()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var gate = new SemaphoreSlim(1, 1);
+        using var cancellation = new CancellationTokenSource();
+        var blocked = new BlockedReadVirtualFile(CreatePartition(0x12000));
+        var cancelled = CreateGodAsync(CreatePartition(0x12000), "Cancelled", TitleId, MediaId,
+            temporary.Path, scanPartition: blocked, buildGate: gate, cancellationToken: cancellation.Token);
+        await blocked.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        using var next = await CreateGodAsync(CreatePartition(0x12000), "Next", TitleId, MediaId,
+            temporary.Path, buildGate: gate).WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]
@@ -349,13 +579,13 @@ public sealed class GodPackageTests
         var changedPayload = CreatePartition(0x12000);
         changedPayload.Write(0x2000, [0x42]);
         using var temporary = new TemporaryDirectory();
-        using var first = await GodPackage.CreateAsync(original, "First display title", TitleId, MediaId,
+        using var first = await CreateGodAsync(original, "First display title", TitleId, MediaId,
             temporary.Path, version: 7);
-        using var renamed = await GodPackage.CreateAsync(original, "Different display title", TitleId, MediaId,
+        using var renamed = await CreateGodAsync(original, "Different display title", TitleId, MediaId,
             temporary.Path, version: 7);
-        using var changedPayloadPackage = await GodPackage.CreateAsync(changedPayload, "First display title",
+        using var changedPayloadPackage = await CreateGodAsync(changedPayload, "First display title",
             TitleId, MediaId, temporary.Path, version: 7);
-        using var changedVersion = await GodPackage.CreateAsync(original, "First display title", TitleId,
+        using var changedVersion = await CreateGodAsync(original, "First display title", TitleId,
             MediaId, temporary.Path, version: 8);
 
         Assert.Equal(first.ContentIdentity, renamed.ContentIdentity);
@@ -369,7 +599,7 @@ public sealed class GodPackageTests
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
 
-        using var package = await GodPackage.CreateAsync(source, "Unspecified Disc", TitleId, MediaId,
+        using var package = await CreateGodAsync(source, "Unspecified Disc", TitleId, MediaId,
             temporary.Path, discNumber: 0, discCount: 0);
 
         var headerFile = Assert.IsAssignableFrom<VirtualFile>(
@@ -387,7 +617,7 @@ public sealed class GodPackageTests
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
 
-        using var package = await GodPackage.CreateAsync(source, title, TitleId, MediaId, temporary.Path);
+        using var package = await CreateGodAsync(source, title, TitleId, MediaId, temporary.Path);
 
         var headerFile = Assert.IsAssignableFrom<VirtualFile>(
             package.ContentRoot.Find(package.PackageRelativePath));
@@ -409,7 +639,7 @@ public sealed class GodPackageTests
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
 
-        using var package = await GodPackage.CreateAsync(source, title, TitleId, MediaId, temporary.Path);
+        using var package = await CreateGodAsync(source, title, TitleId, MediaId, temporary.Path);
 
         var headerFile = Assert.IsAssignableFrom<VirtualFile>(
             package.ContentRoot.Find(package.PackageRelativePath));
@@ -430,7 +660,7 @@ public sealed class GodPackageTests
         var source = CreatePartition(0x12000);
         using var temporary = new TemporaryDirectory();
 
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => GodPackage.CreateAsync(
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => CreateGodAsync(
             source, "Invalid Disc", TitleId, MediaId, temporary.Path,
             discNumber: discNumber, discCount: discCount));
         Assert.Empty(Directory.GetFiles(temporary.Path));
@@ -443,13 +673,13 @@ public sealed class GodPackageTests
         using var temporary = new TemporaryDirectory();
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            GodPackage.CreateAsync(source, "Synthetic", TitleId, MediaId, temporary.Path));
+            CreateGodAsync(source, "Synthetic", TitleId, MediaId, temporary.Path));
 
         Assert.Contains("descriptor", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(Directory.GetFiles(temporary.Path));
     }
 
-    private static SparseVirtualFile CreatePartition(long length, bool includeMarkers = false)
+    internal static SparseVirtualFile CreatePartition(long length, bool includeMarkers = false)
     {
         var source = new SparseVirtualFile("synthetic-partition.iso", length);
         var descriptor = new byte[0x800];
@@ -632,7 +862,7 @@ public sealed class GodPackageTests
         public override ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
             CancellationToken cancellationToken = default)
         {
-            if (offset != GroupBytes)
+            if (offset != BatchBytes)
                 return inner.ReadAsync(offset, buffer, cancellationToken);
 
             Interlocked.Increment(ref activeReads);
@@ -656,6 +886,48 @@ public sealed class GodPackageTests
         }
     }
 
+    private static VirtualFile Part0(GodPackage package) =>
+        Assert.IsAssignableFrom<VirtualFile>(package.ContentRoot.Find(
+            $"0000000000000000/{TitleId:X8}/00007000/{MediaId:X8}.data/Data0000"));
+
+    /// <summary>Blocks every read until released, so a test can tell which scans have started.</summary>
+    private sealed class BlockedReadVirtualFile(VirtualFile inner)
+        : VirtualFile(inner.Name, inner.LastModified)
+    {
+        private readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => started.Task;
+        public override long Length => inner.Length;
+
+        public void Release() => release.TrySetResult();
+
+        public override async ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(cancellationToken);
+            return await inner.ReadAsync(offset, buffer, cancellationToken);
+        }
+    }
+
+    /// <summary>Counts the reads made of it, so a test can show that none were.</summary>
+    private sealed class CountingReadVirtualFile(VirtualFile inner)
+        : VirtualFile(inner.Name, inner.LastModified)
+    {
+        private int reads;
+
+        public int Reads => Volatile.Read(ref reads);
+        public override long Length => inner.Length;
+
+        public override ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref reads);
+            return inner.ReadAsync(offset, buffer, cancellationToken);
+        }
+    }
+
     private sealed class CancellableReadVirtualFile(VirtualFile inner)
         : VirtualFile(inner.Name, inner.LastModified)
     {
@@ -670,7 +942,7 @@ public sealed class GodPackageTests
         public override ValueTask<int> ReadAsync(long offset, Memory<byte> buffer,
             CancellationToken cancellationToken = default)
         {
-            if (offset != GroupBytes)
+            if (offset != BatchBytes)
                 return inner.ReadAsync(offset, buffer, cancellationToken);
 
             Interlocked.Increment(ref activeReads);

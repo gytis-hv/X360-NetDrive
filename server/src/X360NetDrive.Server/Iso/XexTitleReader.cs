@@ -25,19 +25,9 @@ public static class XexTitleReader
     private static async Task<XexTitleMetadata> ReadTitleAsync(VirtualFile executable, uint titleId,
         CancellationToken cancellationToken)
     {
-        var prefix = new byte[24];
-        await executable.ReadExactlyAsync(0, prefix, cancellationToken);
-        if (!prefix.AsSpan(0, 4).SequenceEqual("XEX2"u8))
-            throw new InvalidDataException("Title metadata requires a XEX2 executable.");
-        uint count = Read32(prefix, 20);
-        if (count > 4096 || 24L + count * 8L > executable.Length)
-            throw new InvalidDataException("Invalid XEX title optional-header table.");
-        var headers = new byte[(int)count * 8];
-        await executable.ReadExactlyAsync(24, headers, cancellationToken);
-        var offsets = new Dictionary<uint, uint>();
-        for (int at = 0; at < headers.Length; at += 8)
-            if (!offsets.TryAdd(Read32(headers, at), Read32(headers, at + 4)))
-                throw new InvalidDataException("Duplicate XEX optional-header key.");
+        var headers = await XexHeaders.ReadAsync(executable, "Title metadata requires a XEX2 executable.",
+            "Invalid XEX title optional-header table.", cancellationToken);
+        var offsets = headers.ToUniqueMap();
         if (!offsets.TryGetValue(0x2FF, out uint resourceOffset) ||
             !offsets.TryGetValue(0x3FF, out uint formatOffset) ||
             !offsets.TryGetValue(0x10201, out uint imageBase))
@@ -72,9 +62,9 @@ public static class XexTitleReader
             uint length = Read32(resources, at + 12);
             if (address < imageBase || length is < 24 or > 16 * 1024 * 1024)
                 throw new InvalidDataException("Invalid XEX display-title resource extent.");
-            long imageOffset = Read32(prefix, 8);
+            long imageOffset = headers.ImageOffset;
             long start = (long)address - imageBase;
-            byte[] data = await XexImageReader.ReadResourceAsync(executable, imageOffset, Read32(prefix, 16),
+            byte[] data = await XexImageReader.ReadResourceAsync(executable, imageOffset, headers.SecurityOffset,
                 formatOffset, formatSize, encryption, compression, start, (int)length, cancellationToken);
             return ReadXdbfTitle(data);
         }
@@ -113,7 +103,7 @@ public static class XexTitleReader
             if (type == 3)
                 tables.Add((entryId, (int)offset, (int)length));
             else if (length is >= 8 and <= 65536 &&
-                data.Slice((int)offset, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+                data.Slice((int)offset, 8).SequenceEqual(Png.Signature))
                 icon = data.Slice((int)offset, (int)length).ToArray();
         }
         foreach (var table in tables.OrderBy(table => table.Language == 1 ? 0 : 1).ThenBy(table => table.Language))

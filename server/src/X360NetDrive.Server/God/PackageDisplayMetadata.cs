@@ -10,35 +10,37 @@ public sealed record PackageDisplayMetadata(string? Name, string? Description, s
     public uint Version { get; init; }
     public static async Task<PackageDisplayMetadata?> ReadAsync(VirtualFile file, CancellationToken cancellationToken)
     {
-        const int textEnd = 0x171a;
+        const int textEnd = StfsLayout.ThumbnailStart;
         if (file.Length < textEnd)
             return null;
-        var header = new byte[textEnd];
-        await file.ReadExactlyAsync(0, header, cancellationToken);
-        if (!ExistingGodPackage.HasPackageSignature(header))
+        var bytes = new byte[textEnd];
+        await file.ReadExactlyAsync(0, bytes, cancellationToken);
+        if (!StfsHeader.HasSignature(bytes))
             return null;
-        uint headerSize = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0x340));
-        if (headerSize < textEnd || headerSize > file.Length)
+        var header = new StfsHeader(bytes);
+        if (header.HeaderSize < textEnd || header.HeaderSize > file.Length)
             return null;
-        static string? ReadText(byte[] bytes, int offset, int length)
-        {
-            string value = Encoding.BigEndianUnicode.GetString(bytes, offset, length).Split('\0')[0].Trim();
-            return value.Length == 0 ? null : value;
-        }
-        uint size = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0x1712));
+        uint size = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(StfsLayout.ThumbnailSize));
         byte[]? icon = null;
-        if (size is >= 8 and <= 65536 && headerSize - textEnd >= size)
+        if (size is >= 8 and <= 65536 && header.HeaderSize - textEnd >= size)
         {
             var data = new byte[(int)size];
             await file.ReadExactlyAsync(textEnd, data, cancellationToken);
-            if (data.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+            if (data.AsSpan(0, 8).SequenceEqual(Png.Signature))
                 icon = data;
         }
         return new PackageDisplayMetadata(
-            ReadText(header, 0x411, 0x100) ?? ReadText(header, 0x1691, 0x80),
-            ReadText(header, 0xd11, 0x100), ReadText(header, 0x1611, 0x80),
-            BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0x354)).ToString("X8"),
-            header[0x366], header[0x367], icon)
-            { Version = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0x358)) };
+            ReadText(bytes, StfsLayout.DisplayName, StfsLayout.DisplayNameLength) ??
+                ReadText(bytes, StfsLayout.Title, StfsLayout.TitleLength),
+            ReadText(bytes, StfsLayout.Description, StfsLayout.DisplayNameLength),
+            ReadText(bytes, StfsLayout.Publisher, StfsLayout.TitleLength),
+            header.MediaId.ToString("X8"), header.DiscNumber, header.DiscCount, icon)
+            { Version = header.Version };
+    }
+
+    private static string? ReadText(byte[] bytes, int offset, int length)
+    {
+        string value = Encoding.BigEndianUnicode.GetString(bytes, offset, length).Split('\0')[0].Trim();
+        return value.Length == 0 ? null : value;
     }
 }
