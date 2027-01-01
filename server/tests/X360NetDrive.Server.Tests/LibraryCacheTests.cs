@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using X360NetDrive.Server.Iso;
+using X360NetDrive.Server.God;
 using X360NetDrive.Server.Library;
 using X360NetDrive.Server.Storage;
 using static X360NetDrive.Server.Tests.GodPackageFixtures;
@@ -13,6 +14,184 @@ namespace X360NetDrive.Server.Tests;
 /// <summary>The caches that make a restart cheap, and the cleanup that bounds them.</summary>
 public sealed class LibraryCacheTests
 {
+    [Theory]
+    [InlineData(0x340)]
+    [InlineData(0x360)]
+    [InlineData(0x379)]
+    [InlineData(0x3a9)]
+    public async Task OpenAsync_LooseContentCacheReprobesInvalidCachedHeader(int offset)
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        string source = WriteContentPackage(root, "content", "package", 1, 0x000D0000);
+        string cache = Path.Combine(temp.Path, "cache");
+        string snapshot;
+        using (var first = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root))
+            snapshot = first.Snapshot;
+
+        string cachePath = Assert.Single(Directory.GetFiles(cache, "loose-v1-*.json"));
+        var saved = JsonNode.Parse(await File.ReadAllTextAsync(cachePath))!;
+        byte[] header = Convert.FromBase64String(saved[source]!["Header"]!.GetValue<string>());
+        header[offset] = offset == 0x3a9 ? (byte)1 : (byte)0;
+        if (offset is 0x340 or 0x360)
+            header.AsSpan(offset, 4).Clear();
+        saved[source]!["Header"] = Convert.ToBase64String(header);
+        await File.WriteAllTextAsync(cachePath, saved.ToJsonString());
+        var logger = new RecordingLogger();
+
+        using var repaired = await GameLibrary.OpenAsync(null, null, null, cache, logger, godRoot: root);
+
+        Assert.Equal("content/package", Assert.Single(repaired.ContentPackages).Source);
+        Assert.Empty(repaired.Excluded);
+        Assert.Equal(snapshot, repaired.Snapshot);
+        Assert.Contains(logger.Warnings, warning => warning.Contains("cached STFS header", StringComparison.Ordinal));
+        var persisted = JsonNode.Parse(await File.ReadAllTextAsync(cachePath))!;
+        Assert.NotEqual(Convert.ToBase64String(header), persisted[source]!["Header"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAsync_LooseContentCacheMergesOverlappingScanUpdates(bool existingEntry)
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        string firstPath = WriteContentPackage(root, "a", "first", 1, 2);
+        string secondPath = WriteContentPackage(root, "b", "second", 2, 2);
+        string directory = Path.Combine(temp.Path, "cache");
+        using var firstFile = new LocalVirtualFile(firstPath);
+        using var secondFile = new LocalVirtualFile(secondPath);
+        var header = await StfsHeader.TryReadAsync(firstFile, default);
+        if (existingEntry)
+        {
+            var seed = await LooseContentCache.LoadAsync(directory, root, NullLogger.Instance, default);
+            seed.Remember(firstFile, header, null);
+            await seed.SaveAsync(default);
+        }
+        var first = await LooseContentCache.LoadAsync(directory, root, NullLogger.Instance, default);
+        var second = await LooseContentCache.LoadAsync(directory, root, NullLogger.Instance, default);
+        first.Retain([firstPath, secondPath]);
+        second.Retain([firstPath, secondPath]);
+        first.Remember(firstFile, header, new PackageDisplayMetadata("Fresh display", null, null, "00000000", 0, 0, null));
+        second.Remember(secondFile, await StfsHeader.TryReadAsync(secondFile, default), null);
+
+        await Task.WhenAll(first.SaveAsync(default), second.SaveAsync(default));
+
+        var merged = await LooseContentCache.LoadAsync(directory, root, NullLogger.Instance, default);
+        Assert.True(merged.TryGet(firstFile, out var firstHeader, out var display));
+        Assert.True(merged.TryGet(secondFile, out var secondHeader, out _));
+        Assert.Equal(1u, firstHeader!.Value.TitleId);
+        Assert.Equal(2u, secondHeader!.Value.TitleId);
+        Assert.Equal("Fresh display", display!.Name);
+        Assert.Empty(Directory.GetFiles(directory, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task OpenAsync_LooseContentCacheReusesMetadataAndInvalidatesChangedFiles()
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        string source = WriteContentPackage(root, "content", "package", 0x12345678, 0x000D0000);
+        string cache = Path.Combine(temp.Path, "cache");
+        string snapshot;
+        using (var first = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root))
+            snapshot = first.Snapshot;
+
+        string cachePath = Assert.Single(Directory.GetFiles(cache, "loose-v1-*.json"));
+        var saved = JsonNode.Parse(await File.ReadAllTextAsync(cachePath))!;
+        saved[source]!["Display"]!["Name"] = "Cached display";
+        await File.WriteAllTextAsync(cachePath, saved.ToJsonString());
+
+        using (var warm = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root))
+        {
+            Assert.Equal("Cached display", Assert.Single(warm.ContentPackages).Display!.Name);
+            Assert.Equal(snapshot, warm.Snapshot);
+        }
+
+        File.SetLastWriteTimeUtc(source, FixedTime.AddMinutes(1));
+        using var changed = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root);
+        Assert.Null(Assert.Single(changed.ContentPackages).Display!.Name);
+        Assert.NotEqual(snapshot, changed.Snapshot);
+    }
+
+    [Fact]
+    public async Task OpenAsync_LooseContentCacheReprobesChangedNegativeAndDamagedEntries()
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        WriteIso(root, "a.iso", 1, 2, 1, 1, 0x31);
+        string directory = Path.Combine(root, "z");
+        Directory.CreateDirectory(directory);
+        string source = Path.Combine(directory, "content.iso");
+        await File.WriteAllBytesAsync(source, new byte[0xb000]);
+        File.SetLastWriteTimeUtc(source, FixedTime);
+        string cache = Path.Combine(temp.Path, "cache");
+        using (var first = await GameLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance,
+                   godRoot: root, maxIsos: 1))
+            Assert.Empty(first.ContentPackages);
+
+        WriteContentPackage(root, "z", "content.iso", 1, 2);
+        File.SetLastWriteTimeUtc(source, FixedTime.AddMinutes(1));
+        using (var changed = await GameLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance,
+                   godRoot: root, maxIsos: 1))
+            Assert.Equal("z/content.iso", Assert.Single(changed.ContentPackages).Source);
+
+        string cachePath = Assert.Single(Directory.GetFiles(cache, "loose-v1-*.json"));
+        await File.WriteAllTextAsync(cachePath, "{ broken");
+        var logger = new RecordingLogger();
+        using var repaired = await GameLibrary.OpenAsync(null, root, null, cache, logger,
+            godRoot: root, maxIsos: 1);
+        Assert.Equal("z/content.iso", Assert.Single(repaired.ContentPackages).Source);
+        Assert.Contains(logger.Warnings, warning => warning.Contains("loose-content cache", StringComparison.Ordinal));
+        Assert.NotNull(JsonNode.Parse(await File.ReadAllTextAsync(cachePath)));
+    }
+
+    [Fact]
+    public async Task OpenAsync_LooseContentCacheRejectsIncompleteEntriesAndDropsRemovedFiles()
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        string source = WriteContentPackage(root, "content", "package", 1, 0x000D0000);
+        string removed = WriteContentPackage(root, "content", "removed", 2, 0x000D0000);
+        string cache = Path.Combine(temp.Path, "cache");
+        using (await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root)) { }
+
+        string cachePath = Assert.Single(Directory.GetFiles(cache, "loose-v1-*.json"));
+        var saved = JsonNode.Parse(await File.ReadAllTextAsync(cachePath))!.AsObject();
+        saved[source]!.AsObject().Remove("IsContent");
+        await File.WriteAllTextAsync(cachePath, saved.ToJsonString());
+        File.Delete(removed);
+
+        using var library = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root);
+        Assert.Equal("content/package", Assert.Single(library.ContentPackages).Source);
+        var repaired = JsonNode.Parse(await File.ReadAllTextAsync(cachePath))!.AsObject();
+        Assert.True(repaired[source]!["IsContent"]!.GetValue<bool>());
+        Assert.False(repaired.ContainsKey(removed));
+    }
+
+    [Fact]
+    public async Task OpenAsync_ConcurrentLooseContentScansPublishValidCaches()
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        WriteContentPackage(root, "a", "arcade", 1, 0x000D0000);
+        WriteContentPackage(root, "b", "addon", 1, 2);
+        string cache = Path.Combine(temp.Path, "cache");
+
+        var scans = await Task.WhenAll(
+            GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root),
+            GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root));
+        using var first = scans[0];
+        using var second = scans[1];
+
+        Assert.Equal(first.Snapshot, second.Snapshot);
+        Assert.Equal(first.ContentPackages, second.ContentPackages);
+        string cachePath = Assert.Single(Directory.GetFiles(cache, "loose-v1-*.json"));
+        Assert.NotNull(JsonNode.Parse(await File.ReadAllTextAsync(cachePath)));
+        using var reopened = await GameLibrary.OpenAsync(null, null, null, cache, NullLogger.Instance, godRoot: root);
+        Assert.Equal(first.ContentPackages, reopened.ContentPackages);
+    }
+
     [Fact]
     public async Task OpenAsync_ReadsIsoMetadataFromItsCacheOnTheNextStart()
     {

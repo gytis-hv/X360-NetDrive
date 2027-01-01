@@ -172,6 +172,134 @@ public sealed class GodPackageTests
     }
 
     [Fact]
+    public async Task CreateAsync_OpensDeferredScanForBuildButNotSavedIndex()
+    {
+        var source = CreatePartition(0x12000);
+        var scan = new TrackingVirtualFile(CreatePartition(0x12000));
+        using var temporary = new TemporaryDirectory();
+        int opens = 0;
+        var options = new SvodIndexOptions(temporary.Path)
+        {
+            CacheKey = "deferred",
+            OpenScanPartition = () =>
+            {
+                opens++;
+                return (scan, scan);
+            }
+        };
+        var metadata = new GodMetadata("Deferred", TitleId, MediaId);
+
+        using var built = await GodPackage.CreateAsync(source, metadata, options);
+        using var saved = await GodPackage.CreateAsync(source, metadata, options);
+
+        Assert.Equal(1, opens);
+        Assert.Equal(IndexOrigin.Built, built.Build.Origin);
+        Assert.Equal(IndexOrigin.Saved, saved.Build.Origin);
+        Assert.Equal(built.ContentIdentity, saved.ContentIdentity);
+        Assert.Equal(source.Length, scan.Reads.Sum(read => (long)read.Count));
+        Assert.True(scan.IsDisposed);
+    }
+
+    [Fact]
+    public async Task CreateAsync_PlaceholderDoesNotOpenDeferredScan()
+    {
+        using var temporary = new TemporaryDirectory();
+        var options = new SvodIndexOptions(temporary.Path)
+        {
+            PlaceholderKey = "placeholder",
+            OpenScanPartition = () => throw new InvalidOperationException("The scan must not open.")
+        };
+
+        using var package = await GodPackage.CreateAsync(
+            CreatePartition(0x12000), new GodMetadata("Placeholder", TitleId, MediaId), options);
+
+        Assert.Equal(IndexOrigin.Placeholder, package.Build.Origin);
+        Assert.Empty(Directory.GetFiles(temporary.Path));
+    }
+
+    [Fact]
+    public async Task CreateAsync_DoesNotOpenDeferredScanWhenIndexAppearsWhileWaitingForGate()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var gate = new SemaphoreSlim(1, 1);
+        var observer = new QueuedObserver();
+        var metadata = new GodMetadata("Shared", TitleId, MediaId);
+        var options = new SvodIndexOptions(temporary.Path)
+        {
+            CacheKey = "deferred-shared",
+            BuildGate = gate,
+            Observer = observer,
+            OpenScanPartition = () => throw new InvalidOperationException("The scan must not open.")
+        };
+        await gate.WaitAsync();
+        var waiting = GodPackage.CreateAsync(CreatePartition(0x12000), metadata, options);
+        string identity;
+        try
+        {
+            await observer.QueuedTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(waiting.IsCompleted);
+            using var built = await GodPackage.CreateAsync(CreatePartition(0x12000), metadata,
+                new SvodIndexOptions(temporary.Path) { CacheKey = "deferred-shared" });
+            identity = built.ContentIdentity;
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        using var saved = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(IndexOrigin.Saved, saved.Build.Origin);
+        Assert.Equal(identity, saved.ContentIdentity);
+    }
+
+    [Fact]
+    public async Task CreateAsync_CancelledDeferredScanIsDisposedAndReleasesGate()
+    {
+        using var temporary = new TemporaryDirectory();
+        using var gate = new SemaphoreSlim(1, 1);
+        using var cancellation = new CancellationTokenSource();
+        var blocked = new BlockedReadVirtualFile(CreatePartition(0x12000));
+        var scan = new TrackingVirtualFile(blocked);
+        var options = new SvodIndexOptions(temporary.Path)
+        {
+            CacheKey = "deferred-cancelled",
+            BuildGate = gate,
+            OpenScanPartition = () => (scan, scan)
+        };
+        var creation = GodPackage.CreateAsync(CreatePartition(0x12000),
+            new GodMetadata("Cancelled", TitleId, MediaId), options, cancellation.Token);
+
+        try
+        {
+            await blocked.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            cancellation.Cancel();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.True(scan.IsDisposed);
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Empty(Directory.GetFiles(temporary.Path));
+    }
+
+    [Fact]
+    public async Task CreateAsync_DisposesDeferredScanWithMismatchedLength()
+    {
+        using var temporary = new TemporaryDirectory();
+        var scan = new TrackingVirtualFile(CreatePartition(0x11800));
+        var options = new SvodIndexOptions(temporary.Path) { OpenScanPartition = () => (scan, scan) };
+
+        await Assert.ThrowsAsync<ArgumentException>(() => GodPackage.CreateAsync(
+            CreatePartition(0x12000), new GodMetadata("Mismatch", TitleId, MediaId), options));
+
+        Assert.True(scan.IsDisposed);
+        Assert.Empty(scan.Reads);
+        Assert.Empty(Directory.GetFiles(temporary.Path));
+    }
+
+    [Fact]
     public async Task CreateAsync_UsesScanForExactMultiGroupPartialTailHashesAndKeepsSourceBackedPayload()
     {
         var sourceBytes = CreatePatternedPartitionBytes(checked(2 * GroupBytes + 0x1800));
@@ -801,6 +929,17 @@ public sealed class GodPackageTests
         }
 
         public void Dispose() => Interlocked.Exchange(ref disposed, 1);
+    }
+
+    private sealed class QueuedObserver : IIndexBuildObserver
+    {
+        private readonly TaskCompletionSource queued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task QueuedTask => queued.Task;
+        public void Queued(long bytes) => queued.TrySetResult();
+        public void Started() { }
+        public void Scanned(long bytes) { }
+        public void Ended(bool completed) { }
     }
 
     private sealed class ReadAheadObservingVirtualFile(

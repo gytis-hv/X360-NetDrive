@@ -7,7 +7,7 @@ namespace X360NetDrive.Server.Library;
 /// Imports ready-made GOD packages and loose STFS content packages from a directory tree. With a
 /// <paramref name="label"/> (one of several library roots) what is found is named <c>label/path</c>.
 /// </summary>
-internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, string? label = null)
+internal sealed class GodRootImporter(ScanContext ctx, string cacheDirectory, int maxConcurrency, string? label = null)
 {
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -37,8 +37,11 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
         // An image that was just indexed is an ISO, not a content package: opening it again would cost a read at
         // the start of every image, which on a spinning disk is a seek into each multi-gigabyte file.
         var indexedIsos = ctx.Identities.Select(identity => identity.SourcePath).ToHashSet(PathComparer);
-        var loosePaths = Directory.EnumerateFiles(godSource, "*", options)
-            .Order(StringComparer.OrdinalIgnoreCase).ThenBy(path => path, StringComparer.Ordinal)
+        var paths = Directory.EnumerateFiles(godSource, "*", options)
+            .Order(StringComparer.OrdinalIgnoreCase).ThenBy(path => path, StringComparer.Ordinal).ToArray();
+        var cache = await LooseContentCache.LoadAsync(cacheDirectory, godSource, ctx.Logger, ctx.CancellationToken);
+        cache.Retain(paths);
+        var loosePaths = paths
             .Where(path =>
             {
                 string relative = LibraryScanner.RelativePath(godSource, path);
@@ -48,13 +51,14 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
         foreach (string[] batch in loosePaths.Chunk(maxConcurrency))
         {
             ctx.CancellationToken.ThrowIfCancellationRequested();
-            var probes = batch.Select(path => ProbeLooseContentAsync(path, RootLabels.Name(label, LibraryScanner.RelativePath(godSource, path)))).ToArray();
+            var probes = batch.Select(path => ProbeLooseContentAsync(path,
+                RootLabels.Name(label, LibraryScanner.RelativePath(godSource, path)), cache)).ToArray();
             try
             {
                 foreach (var probe in await Task.WhenAll(probes))
                 {
                     ctx.CancellationToken.ThrowIfCancellationRequested();
-                    await ImportLooseContentAsync(probe);
+                    await ImportLooseContentAsync(probe, cache);
                 }
             }
             finally
@@ -64,6 +68,8 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
                         probe.Result.Dispose();
             }
         }
+        await cache.SaveAsync(ctx.CancellationToken);
+        ctx.CacheFiles.Add(cache.Path);
     }
 
     private async Task ImportGodPackageAsync(string godSource, string directory)
@@ -101,21 +107,22 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
         }
     }
 
-    private async Task<LooseProbe> ProbeLooseContentAsync(string path, string relative)
+    private async Task<LooseProbe> ProbeLooseContentAsync(string path, string relative, LooseContentCache cache)
     {
         LocalVirtualFile? candidate = null;
         try
         {
             candidate = new LocalVirtualFile(path);
-            if (await StfsHeader.TryReadAsync(candidate, ctx.CancellationToken) is not { } header)
-                return new LooseProbe(relative, null, null, null);
-            var probe = new LooseProbe(relative, candidate, header, null);
+            bool cached = cache.TryGet(candidate, out var header, out var display);
+            if (!cached)
+                header = await StfsHeader.TryReadAsync(candidate, ctx.CancellationToken);
+            var probe = new LooseProbe(relative, candidate, header, display, cached, null);
             candidate = null;
             return probe;
         }
         catch (Exception error) when (ContentTree.IsSkippable(error))
         {
-            return new LooseProbe(relative, null, null, error.Message);
+            return new LooseProbe(relative, null, null, null, false, error.Message);
         }
         finally
         {
@@ -123,7 +130,7 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
         }
     }
 
-    private async Task ImportLooseContentAsync(LooseProbe probe)
+    private async Task ImportLooseContentAsync(LooseProbe probe, LooseContentCache cache)
     {
         string relative = probe.Relative;
         if (probe.Error is not null)
@@ -131,8 +138,14 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
             ReportLooseError(relative, probe.Error);
             return;
         }
-        if (probe.File is not { } candidate || probe.Header is not { } header)
+        if (probe.File is not { } candidate)
             return;
+        if (probe.Header is not { } header)
+        {
+            if (!probe.Cached)
+                cache.Remember(candidate, null, null);
+            return;
+        }
         try
         {
             if (header.Type is GodMetadata.OriginalXboxContentType or GodMetadata.GamesOnDemandContentType)
@@ -141,7 +154,9 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
                 return;
             }
             uint titleId = header.ValidateFor(candidate);
-            var display = await PackageDisplayMetadata.ReadAsync(candidate, ctx.CancellationToken);
+            var display = probe.Cached ? probe.Display : await PackageDisplayMetadata.ReadAsync(candidate, ctx.CancellationToken);
+            if (!probe.Cached)
+                cache.Remember(candidate, header, display);
             string packagePath = ctx.Content.Add(candidate, titleId, header.Type);
             ctx.ContentItems.Add(new ContentItem(new ImportedContent(relative, $"Content/{packagePath}") { Display = display }));
             ctx.GodIdentities.Add(new LibraryIdentity(candidate.SourcePath, candidate.Length,
@@ -163,11 +178,14 @@ internal sealed class GodRootImporter(ScanContext ctx, int maxConcurrency, strin
         ctx.Excluded.Add(new ExcludedSource(relative, $"Could not inspect GOD source: {reason}"));
     }
 
-    private sealed class LooseProbe(string relative, LocalVirtualFile? file, StfsHeader? header, string? error) : IDisposable
+    private sealed class LooseProbe(string relative, LocalVirtualFile? file, StfsHeader? header,
+        PackageDisplayMetadata? display, bool cached, string? error) : IDisposable
     {
         public string Relative => relative;
         public LocalVirtualFile? File { get; private set; } = file;
         public StfsHeader? Header => header;
+        public PackageDisplayMetadata? Display => display;
+        public bool Cached => cached;
         public string? Error => error;
 
         public void Transfer() => File = null;

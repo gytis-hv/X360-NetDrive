@@ -9,7 +9,10 @@ internal static class CatalogBuilder
 
     public static CatalogGame[] Build(IReadOnlyList<LibraryItem> items)
     {
-        var contentPackages = items.OfType<ContentItem>().Select(item => item.Package).ToArray();
+        var contentPackages = items.OfType<ContentItem>().Select(item => item.Package)
+            .Select(package => (Package: package, Location: package.Location))
+            .Where(item => !item.Location.IsGame)
+            .ToLookup(item => item.Location.TitleId, item => item.Package, StringComparer.OrdinalIgnoreCase);
         var catalog = new List<CatalogGame>();
         foreach (var item in items)
         {
@@ -35,7 +38,7 @@ internal static class CatalogBuilder
         uint Version = 0, uint[]? DiscMediaIds = null, string? ContentIdentity = null,
         PackageDisplayMetadata? Display = null, byte[]? Icon = null)
     {
-        public CatalogGame Finish(LibraryItem item, ImportedContent[] contentPackages)
+        public CatalogGame Finish(LibraryItem item, ILookup<string, ImportedContent> contentPackages)
         {
             var draft = this;
             if (draft.Display is { } display)
@@ -87,10 +90,8 @@ internal static class CatalogBuilder
 
     private static string SourceName(string source) => Path.GetFileName(source.TrimEnd('/'));
 
-    private static AvailableContent[] FindAvailableContent(string titleId, ImportedContent[] contentPackages) =>
-        titleId == WellKnownTitle.Unknown ? [] : contentPackages
-            .Where(package => string.Equals(package.Location.TitleId, titleId, StringComparison.OrdinalIgnoreCase) &&
-                !package.Location.IsGame)
+    private static AvailableContent[] FindAvailableContent(string titleId, ILookup<string, ImportedContent> contentPackages) =>
+        titleId == WellKnownTitle.Unknown ? [] : contentPackages[titleId]
             .Select(package => new AvailableContent(package.Display?.Name ?? Path.GetFileName(package.PackagePath),
                 package.Source, package.PackagePath)).ToArray();
 

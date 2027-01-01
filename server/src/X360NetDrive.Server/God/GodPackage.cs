@@ -24,6 +24,9 @@ public sealed record SvodIndexOptions(string CacheDirectory)
     /// </summary>
     public VirtualFile? ScanPartition { get; init; }
 
+    /// <summary>Opens a caller-supplied scan partition only when a new index must be built.</summary>
+    internal Func<(VirtualFile Partition, IDisposable Owner)>? OpenScanPartition { get; init; }
+
     /// <summary>
     /// Held while an index is built (not while a saved one is loaded), so callers can keep
     /// bandwidth-bound scans from running side by side.
@@ -190,8 +193,16 @@ public sealed class GodPackage : IDisposable
                 return built;
             observer?.Started();
             var scanning = Stopwatch.StartNew();
-            var master = await SvodHashIndex.BuildAsync(index.ScanPartition ?? isoPartition, isoPartition.Length,
-                geometry, cachePath, appendChecksum: persistentPath is not null, cancellationToken, observer is null ? null : observer.Scanned);
+            var opened = index.OpenScanPartition?.Invoke();
+            byte[] master;
+            using (opened?.Owner)
+            {
+                var scanPartition = opened?.Partition ?? index.ScanPartition ?? isoPartition;
+                if (scanPartition.Length != isoPartition.Length)
+                    throw new ArgumentException("The scan partition must match the game partition length.", nameof(index));
+                master = await SvodHashIndex.BuildAsync(scanPartition, isoPartition.Length,
+                    geometry, cachePath, appendChecksum: persistentPath is not null, cancellationToken, observer is null ? null : observer.Scanned);
+            }
             completed = true;
             var scanned = new IndexBuildInfo(IndexOrigin.Built, gateWait, scanning.Elapsed, isoPartition.Length);
             if (persistentPath is not null && !await PublishAsync(cachePath, persistentPath, cancellationToken))

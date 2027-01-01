@@ -46,9 +46,9 @@ internal static class CacheJanitor
 
     private static bool IsSaved(string name) =>
         (name.StartsWith("svod-v1-", StringComparison.Ordinal) && name.EndsWith(".hashes", StringComparison.Ordinal)) ||
-        IsoMetadataCache.IsEntry(name, ".json");
+        IsoMetadataCache.IsEntry(name, ".json") || LooseContentCache.IsEntry(name, ".json");
 
     private static bool IsInterrupted(string name) =>
         (name.StartsWith("svod-", StringComparison.Ordinal) && name.EndsWith(".hashes", StringComparison.Ordinal)) ||
-        IsoMetadataCache.IsEntry(name, ".tmp");
+        IsoMetadataCache.IsEntry(name, ".tmp") || LooseContentCache.IsEntry(name, ".tmp");
 }

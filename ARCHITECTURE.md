@@ -95,13 +95,28 @@ read that failed on the disk is never saved. A library whose root is also the
 GOD root does not reopen the ISOs it has just indexed to look for loose content
 packages.
 
+Loose-content probes are cached per source root, including files that are not
+STFS packages. An unchanged path, size and timestamp reuse the saved header and
+display metadata; each source is still opened so inaccessible files are reported.
+Changed or damaged entries are probed again, and failed reads are not cached.
+Cached STFS headers are validated against the source before reuse; invalid
+metadata is reported as a cache miss, not a source exclusion. Overlapping scans
+in one server process serialize cache publication and merge their probe updates,
+so an older scan does not discard unrelated updates saved by another scan.
+This also avoids repeating header reads for unselected ISOs in later interim
+scans without assuming that every `.iso` is actually an ISO. As with ISO metadata,
+changing a file while preserving both its size and timestamp can leave its cached
+description stale.
+
 A hash index is built by reading the whole image once, front to back. On Windows
 that pass opens the file without the operating system's buffering and reads it
 in aligned 8 MiB steps, which a disk serves as fast as cached sequential reads,
 so the terabytes of a library are not pushed through the file cache and out of
 the memory the rest of the machine is using. A volume that refuses unbuffered
-reads is read the ordinary way, as is every file on other platforms. Images
-on the same physical disk are hashed one at a time (`--scan-hash-workers`
+reads is read the ordinary way, as is every file on other platforms. The
+sequential reader is opened only after the build gate is acquired and the cache
+is checked again; reusing an index does not allocate its scan buffer. Images on
+the same physical disk are hashed one at a time (`--scan-hash-workers`
 changes that), images on different disks at the same time.
 
 Metadata entries are keyed by path, so moving a library to another drive or

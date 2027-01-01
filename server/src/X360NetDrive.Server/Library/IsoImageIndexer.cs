@@ -197,7 +197,6 @@ internal sealed class IsoImageIndexer(ScanContext ctx, string cacheDirectory, in
     private async Task<GodPackage> CreateGodAsync(LocalVirtualFile file, string path, IsoImage iso, string title,
         IIndexBuildObserver observer, CancellationToken cancellationToken)
     {
-        using var scanFile = SequentialScanFile.Open(path, ctx.Tuning.CachedReads);
         long modified = file.LastModified.UtcTicks;
         var metadata = new GodMetadata(title, iso.TitleId, iso.MediaId)
         {
@@ -219,7 +218,19 @@ internal sealed class IsoImageIndexer(ScanContext ctx, string cacheDirectory, in
                 iso.PartitionOffset,
                 PartitionBytes = iso.Partition.Length
             }),
-            ScanPartition = new SliceVirtualFile(iso.Partition.Name, scanFile, iso.PartitionOffset, iso.Partition.Length),
+            OpenScanPartition = () =>
+            {
+                var scanFile = SequentialScanFile.Open(path, ctx.Tuning.CachedReads);
+                try
+                {
+                    return (new SliceVirtualFile(iso.Partition.Name, scanFile, iso.PartitionOffset, iso.Partition.Length), scanFile);
+                }
+                catch
+                {
+                    scanFile.Dispose();
+                    throw;
+                }
+            },
             BuildGate = ctx.HashGates.For(path),
             PlaceholderKey = ctx.Tuning.SkipHashing ? $"{iso.Fingerprint}:{iso.Partition.Length}" : null,
             Observer = observer

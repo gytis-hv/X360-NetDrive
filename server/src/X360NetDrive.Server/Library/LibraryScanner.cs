@@ -77,7 +77,7 @@ internal sealed class LibraryScanner
         profile.Mark(ScanPhases.Indexing);
         if (!ctx.Tuning.SkipGodRoot)
             foreach (var (godRoot, label) in godRoots)
-                await new GodRootImporter(ctx, maxConcurrency, label).ImportAsync(godRoot);
+                await new GodRootImporter(ctx, cacheDirectory, maxConcurrency, label).ImportAsync(godRoot);
         profile.Mark(ScanPhases.GodRoot);
         new EmbeddedContentScanner(ctx).Expose();
         profile.Mark(ScanPhases.Embedded);

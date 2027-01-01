@@ -85,6 +85,12 @@ cold, `--scan-fresh-cache`):
   540-555 MB/s on the NVMe disk; 84 against 85 MB/s on a USB disk). Only data already in memory is faster cached
   (980 MB/s), which a first scan of a library larger than memory never has.
 
+For ISO metadata indexing, a separate comparison on a USB game library used an
+empty application cache for each run, but a warm operating-system cache. With
+hashing and GOD scanning disabled, 8 workers took 7.73-8.29 s, 4 took
+9.29-9.31 s, and 16 took 8.03-8.11 s. Eight remains the default: this
+comparison does not measure a cold disk or full production scan.
+
 ### Self-contained single-file server
 
 For example, build the Windows x64 executable from PowerShell:

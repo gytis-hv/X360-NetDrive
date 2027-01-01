@@ -13,6 +13,50 @@ namespace X360NetDrive.Server.Tests;
 public sealed class GameLibraryScanTests
 {
     [Fact]
+    public void CatalogBuilder_GroupsAddonsByTitleWithoutChangingTheirOrder()
+    {
+        var export = new VirtualDirectory("", DateTimeOffset.UnixEpoch);
+        var game = new LibraryGame("game.iso", "Game", "abcd1234", "00000001", 1, 1, "unused");
+        var unknown = game with { Source = "unknown.iso", TitleId = "00000000" };
+        LibraryItem[] items =
+        [
+            new IsoItem(game, export),
+            new IsoItem(unknown, export),
+            new ContentItem(new ImportedContent("first", "Content/0000000000000000/ABCD1234/00000002/first")),
+            new ContentItem(new ImportedContent("other", "Content/0000000000000000/12345678/00000002/other")),
+            new ContentItem(new ImportedContent("arcade", "Content/0000000000000000/ABCD1234/000D0000/arcade")),
+            new ContentItem(new ImportedContent("second", "Content/0000000000000000/abcd1234/000B0000/second")),
+            new ContentItem(new ImportedContent("unknown", "Content/0000000000000000/00000000/00000002/unknown"))
+        ];
+
+        var catalog = CatalogBuilder.Build(items);
+
+        Assert.Equal(new[] { "first", "second" }, catalog[0].AvailableContent.Select(content => content.Source));
+        Assert.Empty(catalog[1].AvailableContent);
+        Assert.Equal("arcade", catalog[2].Source);
+    }
+
+    [Fact]
+    public async Task OpenAsync_LimitedIsoScanStillImportsUnselectedContentIsoOnCacheHit()
+    {
+        using var temp = new TemporaryDirectory();
+        string root = Path.Combine(temp.Path, "library");
+        WriteIso(root, "a.iso", 1, 2, 1, 1, 0x31);
+        WriteContentPackage(root, "z", "content.iso", 1, 2);
+        string cache = Path.Combine(temp.Path, "cache");
+
+        using var first = await GameLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance,
+            godRoot: root, maxIsos: 1);
+        using var second = await GameLibrary.OpenAsync(null, root, null, cache, NullLogger.Instance,
+            godRoot: root, maxIsos: 1);
+
+        Assert.Equal("z/content.iso", Assert.Single(second.ContentPackages).Source);
+        Assert.Equal(first.ContentPackages, second.ContentPackages);
+        Assert.Equal(first.Excluded, second.Excluded);
+        Assert.Equal(first.Snapshot, second.Snapshot);
+    }
+
+    [Fact]
     public async Task OpenAsync_ConcurrentContentProbesPreserveOrderAndResults()
     {
         using var temp = new TemporaryDirectory();
