@@ -50,12 +50,12 @@ internal static class ScanDisplay
         var grid = new Grid().AddColumn(new GridColumn().NoWrap()).AddColumn();
         double images = progress.Total == 0 ? 0 : (double)progress.Done / progress.Total;
         grid.AddRow("[grey]ISO images[/]",
-            $"{Bar(images, unicode, "green")} {progress.Done.ToString(Culture)}/{progress.Total.ToString(Culture)} ({images:P0})");
+            $"{Bar(images, unicode, "green")} {progress.Done.ToString(Culture)}/{progress.Total.ToString(Culture)} ({images.ToString("0%", Culture)})");
         if (progress.TotalBytes > 0)
         {
             double bytes = (double)progress.DoneBytes / progress.TotalBytes;
             grid.AddRow("[grey]Data[/]",
-                $"{Bar(bytes, unicode, "blue")} {ScanText.Bytes(progress.DoneBytes)} of {ScanText.Bytes(progress.TotalBytes)} ({bytes:P0})");
+                $"{Bar(bytes, unicode, "blue")} {ScanText.Bytes(progress.DoneBytes)} of {ScanText.Bytes(progress.TotalBytes)} ({bytes.ToString("0%", Culture)})");
         }
         grid.AddRow("[grey]Hash indexes[/]", Hashing(progress));
         string phase = profile.CurrentPhase is { } current

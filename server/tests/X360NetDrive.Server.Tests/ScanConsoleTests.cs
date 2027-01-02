@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
@@ -29,6 +30,7 @@ public sealed partial class ScanConsoleTests
             Ansi = AnsiSupport.No,
             ColorSystem = ColorSystemSupport.NoColors,
             Interactive = InteractionSupport.No,
+            EnvironmentVariables = new(),
             Out = new AnsiConsoleOutput(writer)
         });
         console.Profile.Width = width;
@@ -44,6 +46,7 @@ public sealed partial class ScanConsoleTests
             Ansi = AnsiSupport.Yes,
             ColorSystem = ColorSystemSupport.Standard,
             Interactive = InteractionSupport.Yes,
+            EnvironmentVariables = new(),
             Out = new Terminal(writer, width)
         });
         console.Profile.Width = width;
@@ -113,6 +116,30 @@ public sealed partial class ScanConsoleTests
         // Hashing comes before queued, which comes before opening.
         Assert.True(text.IndexOf("Halo 3", StringComparison.Ordinal) < text.IndexOf("sub/queued.iso", StringComparison.Ordinal));
         Assert.True(text.IndexOf("sub/queued.iso", StringComparison.Ordinal) < text.IndexOf("sub/opening.iso", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("fr-FR")]
+    public void Live_FormatsProgressConsistentlyAcrossCultures(string culture)
+    {
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            var progress = new ScanProgress();
+            progress.Begin(2, 2000);
+            progress.Enter("one.iso", 1000).Dispose();
+
+            string text = Render(ScanDisplay.Live("lib", progress.Snapshot(), new ScanProfile(), [], 100, unicode: false));
+
+            Assert.Contains("1/2 (50%)", text);
+            Assert.Contains("of 2.0 KB (50%)", text);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
     }
 
     [Fact]
